@@ -5,6 +5,7 @@ import java.util.Locale
 enum class ConfirmationAction {
     SEND,
     EDIT,
+    EDIT_RECIPIENT,
     CANCEL
 }
 
@@ -44,6 +45,13 @@ object LocalMessagingParser {
         "nine" to "9"
     )
 
+    private val knownEmailProviders = listOf(
+        "gmail", "yahoo", "outlook", "hotmail", "icloud",
+        "protonmail", "proton", "ymail", "live", "aol", "msn"
+    )
+
+    private val emailRegex = Regex("""^[a-z0-9][a-z0-9._%+-]*@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}$""")
+
     fun detectConfirmationAction(normalized: String): ConfirmationAction? {
         val clean = normalized.trim()
         val cancelPhrases = setOf(
@@ -52,6 +60,20 @@ object LocalMessagingParser {
         )
         if (cancelPhrases.contains(clean) || clean.startsWith("cancel ") || clean.startsWith("discard ")) {
             return ConfirmationAction.CANCEL
+        }
+
+        val editRecipientPhrases = setOf(
+            "edit email", "change email", "fix email", "wrong email", "change email address",
+            "edit email address", "edit recipient", "change recipient", "wrong recipient",
+            "change address", "edit address", "fix address"
+        )
+        if (editRecipientPhrases.contains(clean) ||
+            clean.startsWith("edit email") ||
+            clean.startsWith("change email") ||
+            clean.startsWith("change recipient") ||
+            clean.startsWith("edit recipient")
+        ) {
+            return ConfirmationAction.EDIT_RECIPIENT
         }
 
         val editPhrases = setOf(
@@ -74,25 +96,68 @@ object LocalMessagingParser {
     }
 
     /**
-     * Parses spoken emails such as:
+     * Parses spoken emails with Android STT resilience, handling:
      * - "john dot smith at gmail dot com" -> "john.smith@gmail.com"
-     * - "john.smith@gmail.com" -> "john.smith@gmail.com"
+     * - "to john dot smith at g mail dot calm." -> "john.smith@gmail.com"
+     * - "d, p, o, s, a, d, a, s@gmail.com" -> "dposadas@gmail.com"
+     * - "alex zero seven at gmailcom" -> "alex07@gmail.com"
      */
     fun parseSpokenEmail(raw: String): String? {
-        val trimmed = raw.trim().lowercase(Locale.US)
-        if (trimmed.isBlank()) return null
+        var cleaned = raw.trim().lowercase(Locale.US)
+        if (cleaned.isBlank()) return null
 
-        val directMatch = Regex("""[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}""").find(trimmed)
-        if (directMatch != null) {
-            return directMatch.value
+        // Strip trailing sentence punctuation added by STT
+        cleaned = cleaned.replace(Regex("""[.,!?;:]+$"""), "").trim()
+
+        // Strip conversational prefixes if user responded in full sentence
+        val leadingPrefixes = listOf(
+            Regex("""^(?:please\s+)?(?:send\s+(?:an?\s+)?email\s+to|send\s+(?:it\s+)?to|email\s+to|mail\s+to)\s+"""),
+            Regex("""^(?:the\s+email\s+address\s+is|email\s+address\s+is|the\s+email\s+is|his\s+email\s+is|her\s+email\s+is|my\s+email\s+is|address\s+is|it\s+is|it's|its)\s+"""),
+            Regex("""^(?:to|for|email)\s+""")
+        )
+        var changedPrefix: Boolean
+        do {
+            changedPrefix = false
+            for (prefixRegex in leadingPrefixes) {
+                val next = cleaned.replace(prefixRegex, "").trim()
+                if (next != cleaned) {
+                    cleaned = next
+                    changedPrefix = true
+                }
+            }
+        } while (changedPrefix)
+
+        if (cleaned.isBlank()) return null
+
+        // Remove spoken case markers and commas between spelled-out letters
+        cleaned = cleaned
+            .replace(Regex("""\b(?:capital|upper\s+case|uppercase|lower\s+case|lowercase)\b"""), " ")
+            .replace(",", " ")
+            .replace(Regex("""\s+"""), " ")
+            .trim()
+
+        // Handle STT mishearing "at" as "add" or "that" immediately before a known email provider
+        val providerAlt = knownEmailProviders.joinToString("|")
+        if (!cleaned.contains("@") && !cleaned.contains(" at ") &&
+            !cleaned.contains(" at sign ") && !cleaned.contains(" at the rate ")
+        ) {
+            val sttAtProvider = Regex("""\s+(?:add|that)\s+(?=(?:$providerAlt|g\s*mail|hot\s*mail|out\s*look|i\s*cloud|y\s*mail|proton\s*mail)\b)""")
+            if (sttAtProvider.containsMatchIn(cleaned)) {
+                cleaned = cleaned.replace(sttAtProvider, " @ ")
+            } else {
+                return null
+            }
         }
 
-        if (!trimmed.contains(" at ") && !trimmed.contains("@")) return null
-
-        var converted = " $trimmed "
+        // Convert spoken symbols around spaces
+        var converted = " $cleaned "
             .replace(" at sign ", "@")
             .replace(" at the rate ", "@")
             .replace(" at ", "@")
+            .replace(" dotcom ", ".com ")
+            .replace(" dot calm ", ".com ")
+            .replace(" dot come ", ".com ")
+            .replace(" dot comb ", ".com ")
             .replace(" dot ", ".")
             .replace(" period ", ".")
             .replace(" point ", ".")
@@ -102,15 +167,136 @@ object LocalMessagingParser {
             .replace(" hyphen ", "-")
             .trim()
 
-        // Collapse spaces only around email punctuation / inside the address candidate
-        converted = converted.replace(Regex("""\s*@\s*"""), "@")
+        // Normalize split provider names on domain side
+        val atIdx = converted.lastIndexOf('@')
+        if (atIdx <= 0 || atIdx >= converted.lastIndex) return null
+
+        val rawLocal = converted.substring(0, atIdx).trim()
+        var rawDomain = converted.substring(atIdx + 1).trim()
+
+        // Normalize local part: collapse unambiguous spoken digit runs, then strip spaces
+        val normalizedLocal = normalizeLocalPartTokens(rawLocal)
+            .replace(Regex("""\s*@\s*"""), "")
             .replace(Regex("""\s*\.\s*"""), ".")
             .replace(Regex("""\s*_\s*"""), "_")
             .replace(Regex("""\s*-\s*"""), "-")
+            .replace(" ", "")
+            .trim('.')
 
-        // Remove any remaining spaces if the whole string represents a spoken email
-        val compact = converted.replace(" ", "")
-        return Regex("""^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$""").find(compact)?.value
+        // Normalize domain part
+        rawDomain = rawDomain
+            .replace(Regex("""\bg\s*-?\s*mail\b"""), "gmail")
+            .replace(Regex("""\bgee\s*mail\b"""), "gmail")
+            .replace(Regex("""\bhot\s*-?\s*mail\b"""), "hotmail")
+            .replace(Regex("""\bout\s*-?\s*look\b"""), "outlook")
+            .replace(Regex("""\bi\s*-?\s*cloud\b"""), "icloud")
+            .replace(Regex("""\by\s*-?\s*mail\b"""), "ymail")
+            .replace(Regex("""\bproton\s*-?\s*mail\b"""), "protonmail")
+            .replace(Regex("""\ba\s*o\s*l\b"""), "aol")
+            .replace(Regex("""\s*\.\s*"""), ".")
+            .replace(" ", "")
+            .replace(Regex("""\.(?:calm|come|comb)$"""), ".com")
+
+        // Fix missing dot before .com on well-known email providers (e.g. gmailcom -> gmail.com)
+        for (provider in listOf("gmail", "yahoo", "outlook", "hotmail", "icloud", "protonmail", "ymail", "live", "aol")) {
+            if (rawDomain == "${provider}com") {
+                rawDomain = "$provider.com"
+                break
+            }
+        }
+        rawDomain = rawDomain.trim('.')
+
+        val candidate = "$normalizedLocal@$rawDomain"
+        return emailRegex.find(candidate)?.value
+    }
+
+    private fun normalizeLocalPartTokens(rawLocal: String): String {
+        val tokens = rawLocal.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return ""
+
+        val out = tokens.toMutableList()
+        var i = 0
+        while (i < out.size) {
+            // Look for consecutive sequences of >= 2 digit/number tokens (e.g. "zero seven", "one two three")
+            var j = i
+            while (j < out.size && (out[j].all { it.isDigit() } || wordDigitMap.containsKey(out[j]))) {
+                j++
+            }
+            val runLen = j - i
+            if (runLen >= 2) {
+                for (k in i until j) {
+                    val mapped = wordDigitMap[out[k]]
+                    if (mapped != null) out[k] = mapped
+                }
+                i = j
+            } else {
+                if (out[i] == "zero") {
+                    out[i] = "0"
+                }
+                i++
+            }
+        }
+        return out.joinToString(" ")
+    }
+
+    /**
+     * Formats an email address so Android TTS reads the destination clearly for user verification.
+     * Example: "dennis.posadas@gmail.com" -> "D E N N I S, dot, P O S A D A S, at gmail dot com"
+     */
+    fun formatEmailForSpokenReadback(email: String, spellLocalPart: Boolean = true): String {
+        val clean = email.trim().lowercase(Locale.US)
+        val atIdx = clean.indexOf('@')
+        if (atIdx <= 0 || atIdx >= clean.lastIndex) return clean
+
+        val local = clean.substring(0, atIdx)
+        val domain = clean.substring(atIdx + 1)
+
+        val spokenLocal = if (spellLocalPart) {
+            val parts = mutableListOf<String>()
+            val currentRun = mutableListOf<String>()
+            for (ch in local) {
+                when (ch) {
+                    '.' -> {
+                        if (currentRun.isNotEmpty()) {
+                            parts.add(currentRun.joinToString(" "))
+                            currentRun.clear()
+                        }
+                        parts.add("dot")
+                    }
+                    '_' -> {
+                        if (currentRun.isNotEmpty()) {
+                            parts.add(currentRun.joinToString(" "))
+                            currentRun.clear()
+                        }
+                        parts.add("underscore")
+                    }
+                    '-' -> {
+                        if (currentRun.isNotEmpty()) {
+                            parts.add(currentRun.joinToString(" "))
+                            currentRun.clear()
+                        }
+                        parts.add("dash")
+                    }
+                    '+' -> {
+                        if (currentRun.isNotEmpty()) {
+                            parts.add(currentRun.joinToString(" "))
+                            currentRun.clear()
+                        }
+                        parts.add("plus")
+                    }
+                    else -> currentRun.add(ch.uppercaseChar().toString())
+                }
+            }
+            if (currentRun.isNotEmpty()) {
+                parts.add(currentRun.joinToString(" "))
+            }
+            parts.joinToString(", ")
+        } else {
+            local.replace(".", " dot ").replace("_", " underscore ").replace("-", " dash ")
+        }
+
+        val spokenDomain = domain.replace(".", " dot ")
+        return "$spokenLocal, at $spokenDomain"
     }
 
     /**
@@ -262,12 +448,24 @@ object LocalMessagingParser {
             .trim()
             .trim(',', '.', ':')
 
-        // Check for embedded "telephone 123456" / "phone 123456" / "number 123456" alongside a name
+        // Check for embedded "telephone 123456" / "email john dot smith at gmail dot com" alongside a name
         var extractedPhone = ""
         var extractedEmail = ""
+        var nameBeforeEmail = ""
+        val emailMarkerMatch = Regex("""\b(?:e-?mail|address)\s+(.+)$""", RegexOption.IGNORE_CASE)
+            .find(recipientClause)
+        if (emailMarkerMatch != null) {
+            val possibleEmail = parseSpokenEmail(emailMarkerMatch.groupValues[1])
+            if (possibleEmail != null) {
+                extractedEmail = possibleEmail
+                recipientClause = recipientClause.substring(0, emailMarkerMatch.range.first).trim()
+                nameBeforeEmail = recipientClause
+            }
+        }
+
         val phoneMarkerMatch = Regex("""\b(?:telephone|phone|number|mobile|cell)\s+(.+)$""", RegexOption.IGNORE_CASE)
             .find(recipientClause)
-        if (phoneMarkerMatch != null) {
+        if (phoneMarkerMatch != null && extractedEmail.isEmpty()) {
             val possiblePhone = parseSpokenPhoneNumber(phoneMarkerMatch.groupValues[1])
             if (possiblePhone != null) {
                 extractedPhone = possiblePhone
@@ -301,7 +499,7 @@ object LocalMessagingParser {
         val finalEmail = extractedEmail.ifBlank { matchedContact?.emailAddress.orEmpty() }
         val finalName = when {
             matchedContact != null -> matchedContact.displayName
-            extractedEmail.isNotBlank() -> extractedEmail
+            extractedEmail.isNotBlank() -> nameBeforeEmail.ifBlank { extractedEmail }
             extractedPhone.isNotBlank() -> recipientClause.ifBlank { extractedPhone }
             else -> recipientClause
         }

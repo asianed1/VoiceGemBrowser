@@ -123,6 +123,8 @@ fun VoiceComposeCard(
                             isListening -> "Listening…"
                             draft.stage == ComposeStage.NEEDS_RECIPIENT -> "Say or enter recipient"
                             draft.stage == ComposeStage.DICTATING_BODY -> "Speak or type message"
+                            draft.channel == MessagingChannel.GMAIL && draft.mode == MessagingMode.NEW_MESSAGE ->
+                                "Say Send, Edit, Edit email, or Cancel"
                             else -> "Say Send, Edit, or Cancel"
                         },
                         fontSize = 11.sp,
@@ -259,7 +261,11 @@ fun VoiceComposeCard(
                     onValueChange = { value ->
                         val cleaned = value.trim()
                         if (isEmailMode || cleaned.contains("@")) {
-                            val preservedName = draft.recipientName.ifBlank { cleaned }
+                            val preservedName = if (draft.recipientName.isBlank() || draft.recipientName.contains("@")) {
+                                cleaned
+                            } else {
+                                draft.recipientName
+                            }
                             onRecipientChanged(preservedName, draft.recipientPhone, cleaned)
                         } else {
                             onRecipientChanged(cleaned, cleaned, draft.recipientEmail)

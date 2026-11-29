@@ -48,6 +48,7 @@ class VoiceSpeaker(
     private var currentOnDone: (() -> Unit)? = null
     private var currentOnStart: (() -> Unit)? = null
     private var currentOnError: (() -> Unit)? = null
+    private var activeUtteranceId: String? = null
 
     init {
         tts = TextToSpeech(appContext) { status ->
@@ -188,11 +189,14 @@ class VoiceSpeaker(
     private fun setupProgressListener() {
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
+                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
                 currentOnStart?.invoke()
             }
 
             override fun onDone(utteranceId: String?) {
+                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
                 val callback = currentOnDone
+                activeUtteranceId = null
                 currentOnDone = null
                 currentOnStart = null
                 currentOnError = null
@@ -201,7 +205,9 @@ class VoiceSpeaker(
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
+                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
                 val callback = currentOnError
+                activeUtteranceId = null
                 currentOnDone = null
                 currentOnStart = null
                 currentOnError = null
@@ -209,8 +215,10 @@ class VoiceSpeaker(
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
+                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
                 Log.w("VoiceSpeaker", "TTS error code $errorCode for utterance $utteranceId")
                 val callback = currentOnError
+                activeUtteranceId = null
                 currentOnDone = null
                 currentOnStart = null
                 currentOnError = null
@@ -231,6 +239,7 @@ class VoiceSpeaker(
             return
         }
 
+        activeUtteranceId = utteranceId
         currentOnStart = onStart
         currentOnDone = onDone
         currentOnError = onError
@@ -240,15 +249,25 @@ class VoiceSpeaker(
             putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
         }
 
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+        val status = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId) ?: TextToSpeech.ERROR
+        if (status != TextToSpeech.SUCCESS) {
+            Log.w("VoiceSpeaker", "TTS speak returned error status $status for $utteranceId")
+            val errCb = currentOnError
+            activeUtteranceId = null
+            currentOnDone = null
+            currentOnStart = null
+            currentOnError = null
+            errCb?.invoke()
+        }
     }
 
     fun stop() {
         try {
-            tts?.stop()
+            activeUtteranceId = null
             currentOnDone = null
             currentOnStart = null
             currentOnError = null
+            tts?.stop()
         } catch (e: Exception) {
             Log.w("VoiceSpeaker", "Error stopping TTS", e)
         }

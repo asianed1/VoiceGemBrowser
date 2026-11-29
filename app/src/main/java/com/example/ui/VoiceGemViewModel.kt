@@ -212,6 +212,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     private var preferDirectListenOnFirstStart = false
     private var hasDetectedSpeechInTurn = false
     private var listeningWatchdogJob: Job? = null
+    private var farewellRestoreJob: Job? = null
     private var geminiJob: Job? = null
 
     private val voiceSpeaker = VoiceSpeaker(application) {
@@ -389,6 +390,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
 
     private fun startListeningSequence(dictationMode: Boolean = false) {
         if (!_hasMicPermission.value) return
+        farewellRestoreJob?.cancel()
         listeningWatchdogJob?.cancel()
         hasDetectedSpeechInTurn = false
 
@@ -728,6 +730,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun speakResponse(response: String) {
+        farewellRestoreJob?.cancel()
         listeningWatchdogJob?.cancel()
         audioFocusManager.requestVoicePriorityFocus()
         radioManager.duck(true)
@@ -749,14 +752,17 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 }
             },
             onError = {
-                _assistantState.value = AssistantState.IDLE
-                _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
-                audioFocusManager.abandonVoiceFocus()
+                viewModelScope.launch {
+                    _assistantState.value = AssistantState.IDLE
+                    _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
+                    audioFocusManager.abandonVoiceFocus()
+                }
             }
         )
     }
 
     private fun speakAndListen(text: String, dictationMode: Boolean = false) {
+        farewellRestoreJob?.cancel()
         listeningWatchdogJob?.cancel()
         audioFocusManager.requestVoicePriorityFocus()
         radioManager.duck(true)
@@ -846,39 +852,46 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         voiceRecognizer.stopListening()
         voiceSpeaker.stop()
 
-        val hasAnyRecipient = parsed.recipientPhone.isNotBlank() ||
-            parsed.recipientEmail.isNotBlank() ||
-            parsed.recipientName.isNotBlank()
-
-        val stage = when {
-            !hasAnyRecipient -> ComposeStage.NEEDS_RECIPIENT
-            parsed.messageBody.isBlank() -> ComposeStage.DICTATING_BODY
-            else -> ComposeStage.AWAITING_CONFIRMATION
-        }
-
-        val draft = MessagingDraft(
+        val initialDraft = MessagingDraft(
             mode = MessagingMode.NEW_MESSAGE,
-            stage = stage,
+            stage = ComposeStage.NEEDS_RECIPIENT,
             channel = parsed.channel,
             recipientName = parsed.recipientName,
             recipientPhone = parsed.recipientPhone,
             recipientEmail = parsed.recipientEmail,
             messageBody = parsed.messageBody
         )
+        val hasValidRecipient = initialDraft.hasRecipientInfo()
+
+        val stage = when {
+            !hasValidRecipient -> ComposeStage.NEEDS_RECIPIENT
+            parsed.messageBody.isBlank() -> ComposeStage.DICTATING_BODY
+            else -> ComposeStage.AWAITING_CONFIRMATION
+        }
+
+        val draft = initialDraft.copy(stage = stage)
         _messagingDraft.value = draft
 
         when (stage) {
             ComposeStage.NEEDS_RECIPIENT -> {
                 val prompt = if (parsed.channel == MessagingChannel.GMAIL) {
-                    "Who should I email? Speak their name from Quick Contacts or their email address."
+                    "Who should I email? Speak a Quick Contact name, or say their email address clearly using at and dot."
                 } else {
                     "Who would you like to message on ${parsed.channel.displayName}? Speak a Quick Contact name or phone number."
                 }
                 speakAndListen(prompt, dictationMode = false)
             }
             ComposeStage.DICTATING_BODY -> {
-                val targetLabel = draft.recipientName.ifBlank {
-                    draft.recipientEmail.ifBlank { draft.recipientPhone }
+                val targetLabel = if (draft.channel == MessagingChannel.GMAIL && draft.recipientEmail.isNotBlank()) {
+                    if (draft.recipientName.isNotBlank() && !draft.recipientName.equals(draft.recipientEmail, ignoreCase = true)) {
+                        "${draft.recipientName}, ${LocalMessagingParser.formatEmailForSpokenReadback(draft.recipientEmail, spellLocalPart = false)}"
+                    } else {
+                        LocalMessagingParser.formatEmailForSpokenReadback(draft.recipientEmail, spellLocalPart = true)
+                    }
+                } else {
+                    draft.recipientName.ifBlank {
+                        draft.recipientEmail.ifBlank { draft.recipientPhone }
+                    }
                 }
                 speakAndListen(
                     "Composing ${draft.channel.displayName} message to $targetLabel. What should it say?",
@@ -904,9 +917,21 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             ComposeStage.AWAITING_CONFIRMATION -> {
                 val switchedChannel = detectDraftChannelSwitch(normalized)
                 if (switchedChannel != null && draft.mode == MessagingMode.NEW_MESSAGE) {
-                    val updated = draft.copy(channel = switchedChannel)
+                    val nextStage = if (switchedChannel == MessagingChannel.GMAIL && draft.recipientEmail.isBlank()) {
+                        ComposeStage.NEEDS_RECIPIENT
+                    } else {
+                        ComposeStage.AWAITING_CONFIRMATION
+                    }
+                    val updated = draft.copy(channel = switchedChannel, stage = nextStage)
                     _messagingDraft.value = updated
-                    speakAndListen(buildConfirmationPrompt(updated), dictationMode = false)
+                    if (nextStage == ComposeStage.NEEDS_RECIPIENT) {
+                        speakAndListen(
+                            "Switched to Gmail. Speak their Quick Contact name or full email address using at and dot.",
+                            dictationMode = false
+                        )
+                    } else {
+                        speakAndListen(buildConfirmationPrompt(updated), dictationMode = false)
+                    }
                     return
                 }
                 when (LocalMessagingParser.detectConfirmationAction(normalized)) {
@@ -915,6 +940,25 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                         val updated = draft.copy(stage = ComposeStage.DICTATING_BODY, messageBody = "")
                         _messagingDraft.value = updated
                         speakAndListen("Okay, go ahead and dictate your new message.", dictationMode = true)
+                    }
+                    ConfirmationAction.EDIT_RECIPIENT -> {
+                        if (draft.mode == MessagingMode.NEW_MESSAGE) {
+                            val updated = draft.copy(
+                                stage = ComposeStage.NEEDS_RECIPIENT,
+                                recipientName = "",
+                                recipientPhone = "",
+                                recipientEmail = ""
+                            )
+                            _messagingDraft.value = updated
+                            val prompt = if (draft.channel == MessagingChannel.GMAIL) {
+                                "Okay, speak the email address slowly using at and dot, or say a Quick Contact name."
+                            } else {
+                                "Okay, speak the new recipient name or phone number."
+                            }
+                            speakAndListen(prompt, dictationMode = false)
+                        } else {
+                            speakAndListen(buildConfirmationPrompt(draft), dictationMode = false)
+                        }
                     }
                     ConfirmationAction.CANCEL -> {
                         _messagingDraft.value = null
@@ -926,10 +970,12 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                             _messagingDraft.value = null
                             endChat(spokenFarewell = true)
                         } else {
-                            speakAndListen(
-                                "Say Send to deliver, Edit to rewrite, or Cancel to discard.",
-                                dictationMode = false
-                            )
+                            val hint = if (draft.channel == MessagingChannel.GMAIL && draft.mode == MessagingMode.NEW_MESSAGE) {
+                                "Say Send to deliver, Edit to rewrite message, Edit email to change recipient, or Cancel to discard."
+                            } else {
+                                "Say Send to deliver, Edit to rewrite, or Cancel to discard."
+                            }
+                            speakAndListen(hint, dictationMode = false)
                         }
                     }
                 }
@@ -940,6 +986,20 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                     _messagingDraft.value = null
                     _spokenAnswer.value = "Message cancelled."
                     speakResponse("Message cancelled.")
+                    return
+                }
+                if (action == ConfirmationAction.EDIT_RECIPIENT && draft.mode == MessagingMode.NEW_MESSAGE) {
+                    val updated = draft.copy(
+                        stage = ComposeStage.NEEDS_RECIPIENT,
+                        recipientName = "",
+                        recipientPhone = "",
+                        recipientEmail = ""
+                    )
+                    _messagingDraft.value = updated
+                    speakAndListen(
+                        "Okay, speak the recipient's Quick Contact name or email address.",
+                        dictationMode = false
+                    )
                     return
                 }
                 if (normalized == "exit" || normalized == "quit" || normalized == "end chat") {
@@ -955,12 +1015,19 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 speakAndListen(buildConfirmationPrompt(updated), dictationMode = false)
             }
             ComposeStage.NEEDS_RECIPIENT -> {
-                if (LocalMessagingParser.detectConfirmationAction(normalized) == ConfirmationAction.CANCEL) {
+                val action = LocalMessagingParser.detectConfirmationAction(normalized)
+                if (action == ConfirmationAction.CANCEL) {
                     _messagingDraft.value = null
                     _spokenAnswer.value = "Message cancelled."
                     speakResponse("Message cancelled.")
                     return
                 }
+                if (LocalCommandParser.isExitCommand(normalized)) {
+                    _messagingDraft.value = null
+                    endChat(spokenFarewell = true)
+                    return
+                }
+
                 val parsedEmail = LocalMessagingParser.parseSpokenEmail(rawUtterance).orEmpty()
                 val parsedPhone = if (parsedEmail.isEmpty()) {
                     LocalMessagingParser.parseSpokenPhoneNumber(rawUtterance).orEmpty()
@@ -975,19 +1042,52 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                     else -> draft.channel
                 }
 
+                val resolvedEmail = parsedEmail.ifBlank { matchedContact?.emailAddress.orEmpty() }
+                val resolvedPhone = parsedPhone.ifBlank { matchedContact?.phoneNumber.orEmpty() }
+                val resolvedName = matchedContact?.displayName
+                    ?: parsedEmail.ifBlank { parsedPhone.ifBlank { rawUtterance.trim() } }
+
+                if (updatedChannel == MessagingChannel.GMAIL && resolvedEmail.isBlank()) {
+                    val retryDraft = draft.copy(
+                        channel = MessagingChannel.GMAIL,
+                        recipientName = rawUtterance.trim(),
+                        recipientEmail = "",
+                        stage = ComposeStage.NEEDS_RECIPIENT
+                    )
+                    _messagingDraft.value = retryDraft
+                    speakAndListen(
+                        "I didn't catch a valid email address. Please say it slowly with at and dot, like john dot smith at gmail dot com, or type it in the To Email box.",
+                        dictationMode = false
+                    )
+                    return
+                }
+
+                val nextStage = if (draft.messageBody.isBlank()) {
+                    ComposeStage.DICTATING_BODY
+                } else {
+                    ComposeStage.AWAITING_CONFIRMATION
+                }
                 val updated = draft.copy(
                     channel = updatedChannel,
-                    recipientName = matchedContact?.displayName
-                        ?: parsedEmail.ifBlank { parsedPhone.ifBlank { rawUtterance.trim() } },
-                    recipientPhone = parsedPhone.ifBlank { matchedContact?.phoneNumber.orEmpty() },
-                    recipientEmail = parsedEmail.ifBlank { matchedContact?.emailAddress.orEmpty() },
-                    stage = if (draft.messageBody.isBlank()) ComposeStage.DICTATING_BODY else ComposeStage.AWAITING_CONFIRMATION
+                    recipientName = resolvedName,
+                    recipientPhone = resolvedPhone,
+                    recipientEmail = resolvedEmail,
+                    stage = nextStage
                 )
                 _messagingDraft.value = updated
 
-                if (updated.stage == ComposeStage.DICTATING_BODY) {
+                if (nextStage == ComposeStage.DICTATING_BODY) {
+                    val spokenTarget = if (updatedChannel == MessagingChannel.GMAIL && resolvedEmail.isNotBlank()) {
+                        if (matchedContact != null) {
+                            "${matchedContact.displayName}, ${LocalMessagingParser.formatEmailForSpokenReadback(resolvedEmail, spellLocalPart = false)}"
+                        } else {
+                            "email ${LocalMessagingParser.formatEmailForSpokenReadback(resolvedEmail, spellLocalPart = true)}"
+                        }
+                    } else {
+                        updated.recipientName
+                    }
                     speakAndListen(
-                        "Got it, ${updated.recipientName}. What would you like to say?",
+                        "Got it, $spokenTarget. What would you like to say?",
                         dictationMode = true
                     )
                 } else {
@@ -998,15 +1098,32 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun buildConfirmationPrompt(draft: MessagingDraft): String {
-        val target = draft.recipientName.ifBlank {
-            draft.recipientEmail.ifBlank { draft.recipientPhone.ifBlank { "your contact" } }
+        val target = when {
+            draft.channel == MessagingChannel.GMAIL && draft.recipientEmail.isNotBlank() -> {
+                val isDistinctName = draft.recipientName.isNotBlank() &&
+                    !draft.recipientName.equals(draft.recipientEmail, ignoreCase = true) &&
+                    !draft.recipientName.contains("@")
+                if (isDistinctName) {
+                    "${draft.recipientName}, ${LocalMessagingParser.formatEmailForSpokenReadback(draft.recipientEmail, spellLocalPart = true)}"
+                } else {
+                    LocalMessagingParser.formatEmailForSpokenReadback(draft.recipientEmail, spellLocalPart = true)
+                }
+            }
+            else -> draft.recipientName.ifBlank {
+                draft.recipientEmail.ifBlank { draft.recipientPhone.ifBlank { "your contact" } }
+            }
         }
-        val deliveryNote = if (draft.mode == MessagingMode.SILENT_REPLY && draft.hasDirectRemoteInput) {
-            "Send reply to $target on ${draft.channel.displayName} saying: ${draft.messageBody}. Say Send, Edit, or Cancel."
-        } else {
-            "Prepare ${draft.channel.displayName} message to $target saying: ${draft.messageBody}. Say Send to open and confirm, Edit, or Cancel."
+        return when {
+            draft.mode == MessagingMode.SILENT_REPLY && draft.hasDirectRemoteInput -> {
+                "Send reply to $target on ${draft.channel.displayName} saying: ${draft.messageBody}. Say Send, Edit, or Cancel."
+            }
+            draft.channel == MessagingChannel.GMAIL && draft.mode == MessagingMode.NEW_MESSAGE -> {
+                "Prepare Gmail message to $target, saying: ${draft.messageBody}. Say Send to open and confirm, Edit, Edit email, or Cancel."
+            }
+            else -> {
+                "Prepare ${draft.channel.displayName} message to $target saying: ${draft.messageBody}. Say Send to open and confirm, Edit, or Cancel."
+            }
         }
-        return deliveryNote
     }
 
     fun startVoiceReplyForMessage(message: CapturedMessage) {
@@ -1331,11 +1448,17 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun endChat(spokenFarewell: Boolean = true) {
+        farewellRestoreJob?.cancel()
         listeningWatchdogJob?.cancel()
         geminiJob?.cancel()
         geminiJob = null
         voiceRecognizer.cancel()
         voiceSpeaker.stop()
+
+        // Always restore 100% media volume & release assistant audio focus immediately on End
+        // so radio, podcasts, and external apps never remain ducked if farewell TTS is interrupted/skipped.
+        radioManager.duck(false)
+        audioFocusManager.abandonVoiceFocus()
 
         _liveTranscript.value = ""
         _rmsLevel.value = 0f
@@ -1345,28 +1468,37 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
         soundFx.playShutdownCue()
 
-        if (spokenFarewell) {
-            audioFocusManager.requestVoicePriorityFocus()
-            radioManager.duck(true)
+        if (spokenFarewell && voiceSpeaker.isReady) {
             _assistantState.value = AssistantState.SPEAKING
+            farewellRestoreJob = viewModelScope.launch {
+                delay(1_800L)
+                if (_assistantState.value == AssistantState.SPEAKING) {
+                    _assistantState.value = AssistantState.IDLE
+                }
+                radioManager.duck(false)
+                audioFocusManager.abandonVoiceFocus()
+            }
             voiceSpeaker.speak(
                 text = "Goodbye!",
                 utteranceId = "farewell_${System.currentTimeMillis()}",
                 onDone = {
+                    farewellRestoreJob?.cancel()
                     _assistantState.value = AssistantState.IDLE
+                    radioManager.duck(false)
                     audioFocusManager.abandonVoiceFocus()
                 },
                 onError = {
+                    farewellRestoreJob?.cancel()
                     _assistantState.value = AssistantState.IDLE
+                    radioManager.duck(false)
                     audioFocusManager.abandonVoiceFocus()
                 }
             )
-        } else {
-            audioFocusManager.abandonVoiceFocus()
         }
     }
 
     fun exitApplication(activity: android.app.Activity?) {
+        farewellRestoreJob?.cancel()
         listeningWatchdogJob?.cancel()
         geminiJob?.cancel()
         voiceRecognizer.destroy()
@@ -1385,6 +1517,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         super.onCleared()
+        farewellRestoreJob?.cancel()
         listeningWatchdogJob?.cancel()
         geminiJob?.cancel()
         RadioServiceBridge.onTogglePlayPause = null
