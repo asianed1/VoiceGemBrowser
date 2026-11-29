@@ -5,17 +5,25 @@ import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.res.painterResource
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -33,12 +41,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CallEnd
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.Keyboard
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MicOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Stop
@@ -78,9 +87,12 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
@@ -95,7 +107,6 @@ import com.example.ui.components.QuickContactsSheet
 import com.example.ui.components.RadioStationsSheet
 import com.example.ui.components.TextInputFallbackDialog
 import com.example.ui.components.VoiceComposeCard
-import com.example.ui.components.VoiceGemOrb
 import com.example.ui.theme.GemCardBorder
 import com.example.ui.theme.GemCyan
 import com.example.ui.theme.GemDarkCard
@@ -120,10 +131,10 @@ fun VoiceGemScreen(
     val liveTranscript by viewModel.liveTranscript.collectAsState()
     val currentQuestion by viewModel.currentQuestion.collectAsState()
     val spokenAnswer by viewModel.spokenAnswer.collectAsState()
-    val statusText by viewModel.statusText.collectAsState()
     val history by viewModel.conversationHistory.collectAsState()
     val speechRate by viewModel.speechRate.collectAsState()
     val pitch by viewModel.pitch.collectAsState()
+    val speechAssistEnabled by viewModel.speechAssistEnabled.collectAsState()
     val hasMicPermission by viewModel.hasMicPermission.collectAsState()
     val userProfile by viewModel.userProfile.collectAsState()
     val showOnboarding by viewModel.showOnboarding.collectAsState()
@@ -321,75 +332,104 @@ fun VoiceGemScreen(
         containerColor = GemDeepNavy,
         modifier = modifier.fillMaxSize()
     ) { innerPadding ->
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+            contentAlignment = Alignment.TopCenter
         ) {
-            // Flexible Middle Hero Zone: scrolls cleanly on compact screens while keeping bottom cockpit decks pinned!
+            val isCompactHeight = maxHeight < 560.dp
+            val tileHeight = if (isCompactHeight) 60.dp else 80.dp
+            val controlHeight = if (isCompactHeight) 64.dp else 84.dp
+
             Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .widthIn(max = 600.dp)
-                    .verticalScroll(rememberScrollState()),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.SpaceEvenly
+                modifier = Modifier.fillMaxSize(),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-            // Permission request banner if microphone access is needed
-            if (!hasMicPermission) {
-                Card(
-                    shape = RoundedCornerShape(18.dp),
-                    colors = CardDefaults.cardColors(containerColor = GemDarkCard),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, GemRose.copy(alpha = 0.6f)),
+                // Flexible Middle Zone: Spoken Answer card moved up with generous height (scrolls cleanly when banners/cards/compact screen appear)
+                val activeDraft = messagingDraft
+                val activeGoogleQuery = pendingGoogleSearchQuery
+                val hasSecondaryCards = activeDraft != null || !activeGoogleQuery.isNullOrBlank()
+                val shouldScrollMiddle = hasSecondaryCards ||
+                    isCompactHeight ||
+                    !hasMicPermission ||
+                    currentRadioStation != null ||
+                    unreadMessagesCount > 0
+
+                Column(
                     modifier = Modifier
+                        .weight(1f)
                         .fillMaxWidth()
-                        .padding(top = 12.dp)
-                        .testTag("permission_banner")
+                        .widthIn(max = 600.dp)
+                        .let { if (shouldScrollMiddle) it.verticalScroll(rememberScrollState()) else it },
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Column(
-                        modifier = Modifier.padding(16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Mic,
-                            contentDescription = null,
-                            tint = GemRose,
-                            modifier = Modifier.size(32.dp)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "Microphone Access Required",
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Bold,
-                            color = Color.White
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "VoiceGem is a 100% voice-first spoken browser. Please allow microphone access to speak your queries.",
-                            fontSize = 13.sp,
-                            textAlign = TextAlign.Center,
-                            color = TextSecondaryLight
-                        )
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Button(
-                            onClick = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
-                            colors = ButtonDefaults.buttonColors(containerColor = GemRose),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.testTag("grant_permission_button")
+                    // Permission request banner if microphone access is needed
+                    if (!hasMicPermission) {
+                        Card(
+                            shape = RoundedCornerShape(18.dp),
+                            colors = CardDefaults.cardColors(containerColor = GemDarkCard),
+                            border = androidx.compose.foundation.BorderStroke(1.dp, GemRose.copy(alpha = 0.6f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = if (isCompactHeight) 6.dp else 12.dp)
+                                .testTag("permission_banner")
                         ) {
-                            Text("Enable Voice Microphone", color = Color.White, fontWeight = FontWeight.Bold)
+                            Column(
+                                modifier = Modifier.padding(if (isCompactHeight) 10.dp else 14.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Mic,
+                                        contentDescription = null,
+                                        tint = GemRose,
+                                        modifier = Modifier.size(if (isCompactHeight) 22.dp else 28.dp)
+                                    )
+                                    Text(
+                                        text = "Microphone Access Required",
+                                        fontSize = if (isCompactHeight) 14.sp else 16.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Color.White
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Text(
+                                    text = if (isCompactHeight) {
+                                        "Allow microphone access to speak queries."
+                                    } else {
+                                        "VoiceGem is a 100% voice-first spoken browser. Please allow microphone access to speak your queries."
+                                    },
+                                    fontSize = 12.sp,
+                                    textAlign = TextAlign.Center,
+                                    color = TextSecondaryLight
+                                )
+                                Spacer(modifier = Modifier.height(if (isCompactHeight) 8.dp else 10.dp))
+                                Button(
+                                    onClick = { permissionLauncher.launch(Manifest.permission.RECORD_AUDIO) },
+                                    colors = ButtonDefaults.buttonColors(containerColor = GemRose),
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier
+                                        .heightIn(min = 48.dp)
+                                        .testTag("grant_permission_button")
+                                ) {
+                                    Text("Enable Voice Microphone", color = Color.White, fontWeight = FontWeight.Bold)
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            Spacer(modifier = Modifier.height(8.dp))
+                    Spacer(modifier = Modifier.height(6.dp))
 
-            // State Pill Badge
-            StateIndicatorBadge(state = state, statusText = statusText)
+                    // Compact State Pill Badge only (no extra status prompt text below it)
+                    StateIndicatorBadge(
+                        state = state,
+                        speechAssistEnabled = speechAssistEnabled
+                    )
 
             // Car Stereo Connected Pill
             if (carAudioStatus.isConnected) {
@@ -567,37 +607,35 @@ fun VoiceGemScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(6.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            // The Glowing Centerpiece Voice Gem Orb
-            VoiceGemOrb(
-                state = state,
-                rmsLevel = rmsLevel,
-                onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    viewModel.onGemOrbClicked()
-                },
-                containerSize = 196.dp,
-                bodySize = 148.dp,
-                modifier = Modifier.padding(vertical = 4.dp)
-            )
-
-            // Spoken Transcription / Live Voice Card
+            // Expanded Spoken Answer / Waiting Waveform Card moved high up into center zone
             VoiceConversationHUD(
                 state = state,
+                rmsLevel = rmsLevel,
                 liveTranscript = liveTranscript,
                 currentQuestion = currentQuestion,
                 spokenAnswer = spokenAnswer,
+                speechAssistEnabled = speechAssistEnabled,
+                onFinishListening = { viewModel.finishListeningEarly() },
                 onInterrupt = { viewModel.interruptSpeech() },
                 onReplay = {
                     if (spokenAnswer.isNotBlank()) {
                         viewModel.speakTextDirectly(spokenAnswer)
                     }
+                },
+                minHeight = if (isCompactHeight) 96.dp else 160.dp,
+                enableInternalScroll = !shouldScrollMiddle,
+                modifier = if (shouldScrollMiddle) {
+                    Modifier.fillMaxWidth()
+                } else {
+                    Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
                 }
             )
 
             // Active Zero-Gemini Spoken Reply / New Message Compose Draft Card
-            val activeDraft = messagingDraft
             if (activeDraft != null) {
                 Spacer(modifier = Modifier.height(10.dp))
                 VoiceComposeCard(
@@ -617,7 +655,6 @@ fun VoiceGemScreen(
             }
 
             // Approach B: Explicit Exit Warning Card before opening visual Google Search
-            val activeGoogleQuery = pendingGoogleSearchQuery
             if (!activeGoogleQuery.isNullOrBlank()) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Card(
@@ -701,6 +738,7 @@ fun VoiceGemScreen(
                     unreadMessagesCount = unreadMessagesCount,
                     isRadioActive = isRadioPlaying || isRadioLoading,
                     isCarConnected = carAudioStatus.isConnected,
+                    tileHeight = tileHeight,
                     onOpenMessages = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         showMessagesSheet = true
@@ -719,9 +757,10 @@ fun VoiceGemScreen(
                     }
                 )
 
-                // Deck 2: Anchored Clean 3-Button Action & Hang-Up Dock (Type | Tap to Speak | End)
+                // Deck 2: Anchored Clean 3-Button Action & Hang-Up Dock (Type | Mic | End)
                 BottomControlsBar(
                     state = state,
+                    controlHeight = controlHeight,
                     onOpenKeyboard = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                         showTextInputDialog = true
@@ -732,10 +771,11 @@ fun VoiceGemScreen(
                     },
                     onMainActionClick = {
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        viewModel.onGemOrbClicked()
+                        viewModel.onMicToggleClicked()
                     }
                 )
             }
+        }
         }
     }
 
@@ -757,6 +797,8 @@ fun VoiceGemScreen(
             onSpeechRateChange = { viewModel.setSpeechRate(it) },
             pitch = pitch,
             onPitchChange = { viewModel.setPitch(it) },
+            speechAssistEnabled = speechAssistEnabled,
+            onSpeechAssistChange = { viewModel.setSpeechAssistEnabled(it) },
             onTestVoice = { viewModel.testVoice() },
             onDismiss = { showSettingsDialog = false }
         )
@@ -894,22 +936,25 @@ fun VoiceGemScreen(
 @Composable
 private fun StateIndicatorBadge(
     state: AssistantState,
-    statusText: String
+    speechAssistEnabled: Boolean
 ) {
     val (badgeBg, dotColor, label) = when (state) {
-        AssistantState.LISTENING -> Triple(GemEmerald.copy(alpha = 0.15f), GemEmerald, "Listening")
+        AssistantState.LISTENING -> Triple(GemEmerald.copy(alpha = 0.16f), GemEmerald, "Listening")
         AssistantState.PROCESSING -> Triple(GemCyan.copy(alpha = 0.15f), GemCyan, "Thinking")
         AssistantState.SPEAKING -> Triple(GemViolet.copy(alpha = 0.15f), GemViolet, "Speaking")
         AssistantState.IDLE -> Triple(GemDarkCard, GemCyan.copy(alpha = 0.7f), "Ready")
         AssistantState.ERROR -> Triple(GemRose.copy(alpha = 0.15f), GemRose, "Alert")
     }
 
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
         Box(
             modifier = Modifier
                 .clip(RoundedCornerShape(20.dp))
                 .background(badgeBg)
-                .border(1.dp, dotColor.copy(alpha = 0.4f), RoundedCornerShape(20.dp))
+                .border(1.dp, dotColor.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
                 .padding(horizontal = 14.dp, vertical = 6.dp)
                 .testTag("state_indicator_badge"),
             contentAlignment = Alignment.Center
@@ -934,116 +979,253 @@ private fun StateIndicatorBadge(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Text(
-            text = statusText,
-            fontSize = 14.sp,
-            color = Color.White.copy(alpha = 0.9f),
-            textAlign = TextAlign.Center,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 16.dp)
-        )
+        if (speechAssistEnabled) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(GemEmerald.copy(alpha = 0.12f))
+                    .border(1.dp, GemEmerald.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+                    .testTag("speech_assist_active_pill"),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "SPEECH ASSIST",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.6.sp,
+                    color = GemEmerald
+                )
+            }
+        }
     }
 }
 
 @Composable
-private fun VoiceConversationHUD(
+private fun LiveAudioWaveform(
+    rmsLevel: Float,
+    modifier: Modifier = Modifier
+) {
+    val transition = rememberInfiniteTransition(label = "waveform_motion")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = (2f * Math.PI).toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1200, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "waveform_phase"
+    )
+
+    Canvas(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(38.dp)
+            .testTag("listening_waveform")
+    ) {
+        val barCount = 29
+        val spacing = 4.dp.toPx()
+        val totalSpacing = spacing * (barCount - 1)
+        val barWidth = ((size.width - totalSpacing) / barCount).coerceAtLeast(2.dp.toPx())
+        val centerY = size.height / 2f
+        val maxBarHalf = (size.height * 0.44f).coerceAtLeast(6.dp.toPx())
+        val voiceGain = (0.24f + rmsLevel * 0.76f).coerceIn(0.24f, 1.0f)
+
+        for (i in 0 until barCount) {
+            val distanceFromCenter = kotlin.math.abs(i - barCount / 2f) / (barCount / 2f)
+            val envelope = (1f - distanceFromCenter * 0.68f).coerceIn(0.2f, 1f)
+            val wave = (kotlin.math.sin(phase + i * 0.55f) * 0.5f + 0.5f)
+            val barHalfHeight = (3.dp.toPx() + maxBarHalf * envelope * wave * voiceGain)
+            val x = i * (barWidth + spacing)
+            val alpha = (0.35f + 0.65f * envelope).coerceIn(0.3f, 1f)
+
+            drawRoundRect(
+                color = GemEmerald.copy(alpha = alpha),
+                topLeft = Offset(x, centerY - barHalfHeight),
+                size = Size(barWidth, barHalfHeight * 2f),
+                cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun VoiceConversationHUD(
     state: AssistantState,
+    rmsLevel: Float,
     liveTranscript: String,
     currentQuestion: String,
     spokenAnswer: String,
+    speechAssistEnabled: Boolean,
+    onFinishListening: () -> Unit,
     onInterrupt: () -> Unit,
-    onReplay: () -> Unit
+    onReplay: () -> Unit,
+    minHeight: Dp = 150.dp,
+    enableInternalScroll: Boolean = true,
+    modifier: Modifier = Modifier
 ) {
+    val isListening = state == AssistantState.LISTENING
+    val cardBorderColor = if (isListening) GemEmerald.copy(alpha = 0.65f) else GemCardBorder
+
     Card(
         shape = RoundedCornerShape(22.dp),
         colors = CardDefaults.cardColors(containerColor = GemDarkSurface),
-        border = androidx.compose.foundation.BorderStroke(1.dp, GemCardBorder),
-        modifier = Modifier
+        border = androidx.compose.foundation.BorderStroke(1.2.dp, cardBorderColor),
+        modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = minHeight)
             .shadow(16.dp, RoundedCornerShape(22.dp), spotColor = Color.Black)
             .testTag("conversation_hud_card")
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 76.dp, max = 148.dp)
-                .verticalScroll(rememberScrollState())
-                .padding(14.dp)
+                .let { if (enableInternalScroll) it.verticalScroll(rememberScrollState()) else it }
+                .padding(16.dp)
         ) {
-            // Live speech transcription or active question
-            if (liveTranscript.isNotBlank() || currentQuestion.isNotBlank()) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Mic,
-                        contentDescription = null,
-                        tint = GemCyan,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (state == AssistantState.LISTENING && liveTranscript.isNotBlank()) "Hearing you:" else "Your Question:",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = GemCyan
-                    )
-                }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = if (liveTranscript.isNotBlank()) liveTranscript else currentQuestion,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Normal,
-                    color = Color.White,
-                    lineHeight = 20.sp
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-            }
-
-            // VoiceGem Spoken Response section
-            if (spokenAnswer.isNotBlank()) {
-                if (liveTranscript.isNotBlank() || currentQuestion.isNotBlank()) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(1.dp)
-                            .background(GemCardBorder.copy(alpha = 0.5f))
-                    )
-                    Spacer(modifier = Modifier.height(10.dp))
-                }
-
+            if (isListening) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(9.dp)
+                                .clip(CircleShape)
+                                .background(GemEmerald)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Waiting",
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            color = GemEmerald,
+                            modifier = Modifier.testTag("waiting_listening_label")
+                        )
+                    }
+
+                    if (speechAssistEnabled) {
+                        Box(
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(GemEmerald.copy(alpha = 0.22f))
+                                .border(1.dp, GemEmerald, RoundedCornerShape(10.dp))
+                                .clickable { onFinishListening() }
+                                .padding(horizontal = 14.dp, vertical = 10.dp)
+                                .testTag("finish_speaking_button"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Done Speaking",
+                                    tint = GemEmerald,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "Done",
+                                    color = GemEmerald,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
+                LiveAudioWaveform(rmsLevel = rmsLevel)
+
+                if (liveTranscript.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(14.dp))
+                    Text(
+                        text = liveTranscript,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = Color.White,
+                        lineHeight = 22.sp
+                    )
+                }
+            } else {
+                // Mic is OFF: show previous Q&A screen if available, otherwise remain cleanly blank
+                if (currentQuestion.isNotBlank()) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                            imageVector = Icons.Default.Mic,
                             contentDescription = null,
-                            tint = GemViolet,
+                            tint = GemCyan,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "Spoken Answer:",
-                            fontSize = 12.sp,
+                            text = "Your Question:",
+                            fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = GemViolet
+                            color = GemCyan
                         )
                     }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = currentQuestion,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Normal,
+                        color = Color.White,
+                        lineHeight = 22.sp
+                    )
+                    if (spokenAnswer.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+                }
 
-                    Row {
+                if (spokenAnswer.isNotBlank()) {
+                    if (currentQuestion.isNotBlank()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(1.dp)
+                                .background(GemCardBorder.copy(alpha = 0.5f))
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.VolumeUp,
+                                contentDescription = null,
+                                tint = GemViolet,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Spoken Answer:",
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GemViolet
+                            )
+                        }
+
                         if (state == AssistantState.SPEAKING) {
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .clip(RoundedCornerShape(8.dp))
                                     .background(GemRose.copy(alpha = 0.2f))
                                     .clickable { onInterrupt() }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Row(
@@ -1062,34 +1244,26 @@ private fun VoiceConversationHUD(
                         } else {
                             IconButton(
                                 onClick = onReplay,
-                                modifier = Modifier.size(32.dp)
+                                modifier = Modifier.size(48.dp)
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Filled.VolumeUp,
                                     contentDescription = "Hear answer again",
                                     tint = GemCyan,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
                     }
-                }
 
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = spokenAnswer,
-                    fontSize = 15.sp,
-                    lineHeight = 21.sp,
-                    color = Color.White.copy(alpha = 0.95f)
-                )
-            } else if (state == AssistantState.IDLE) {
-                Text(
-                    text = "Tap Speak or the Gem to ask a question, play a podcast, check unread messages, or say \"Reply back\" / \"Send SMS to…\" hands-free.",
-                    fontSize = 13.sp,
-                    color = TextSecondaryLight,
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = spokenAnswer,
+                        fontSize = 16.sp,
+                        lineHeight = 23.sp,
+                        color = Color.White.copy(alpha = 0.95f)
+                    )
+                }
             }
         }
     }
@@ -1100,6 +1274,7 @@ private fun CockpitFeatureTilesRow(
     unreadMessagesCount: Int,
     isRadioActive: Boolean,
     isCarConnected: Boolean,
+    tileHeight: Dp = 80.dp,
     onOpenMessages: () -> Unit,
     onOpenRadio: () -> Unit,
     onOpenCarAudio: () -> Unit,
@@ -1118,6 +1293,7 @@ private fun CockpitFeatureTilesRow(
             badgeCount = unreadMessagesCount,
             contentDescription = "Message Summaries",
             onClick = onOpenMessages,
+            tileHeight = tileHeight,
             modifier = Modifier
                 .weight(1f)
                 .testTag("open_messages_button")
@@ -1132,6 +1308,7 @@ private fun CockpitFeatureTilesRow(
             badgeCount = 0,
             contentDescription = "Radio & Podcasts",
             onClick = onOpenRadio,
+            tileHeight = tileHeight,
             modifier = Modifier
                 .weight(1f)
                 .testTag("open_radio_button")
@@ -1146,6 +1323,7 @@ private fun CockpitFeatureTilesRow(
             badgeCount = 0,
             contentDescription = "Car Stereo Playback",
             onClick = onOpenCarAudio,
+            tileHeight = tileHeight,
             modifier = Modifier
                 .weight(1f)
                 .testTag("open_car_audio_button")
@@ -1159,6 +1337,7 @@ private fun CockpitFeatureTilesRow(
             badgeCount = 0,
             contentDescription = "Voice Settings",
             onClick = onOpenSettings,
+            tileHeight = tileHeight,
             modifier = Modifier
                 .weight(1f)
                 .testTag("open_settings_button")
@@ -1175,6 +1354,7 @@ private fun CockpitTileButton(
     badgeCount: Int,
     contentDescription: String,
     onClick: () -> Unit,
+    tileHeight: Dp = 80.dp,
     modifier: Modifier = Modifier
 ) {
     val bgColor = if (isHighlighted) tint.copy(alpha = 0.14f) else GemDarkSurface
@@ -1185,7 +1365,7 @@ private fun CockpitTileButton(
         shape = RoundedCornerShape(16.dp),
         color = bgColor,
         border = androidx.compose.foundation.BorderStroke(1.dp, borderColor),
-        modifier = modifier.height(68.dp)
+        modifier = modifier.height(tileHeight)
     ) {
         Box(
             modifier = Modifier.fillMaxSize(),
@@ -1200,12 +1380,12 @@ private fun CockpitTileButton(
                     imageVector = icon,
                     contentDescription = contentDescription,
                     tint = if (isHighlighted) tint else Color.White.copy(alpha = 0.88f),
-                    modifier = Modifier.size(24.dp)
+                    modifier = Modifier.size(26.dp)
                 )
-                Spacer(modifier = Modifier.height(5.dp))
+                Spacer(modifier = Modifier.height(6.dp))
                 Text(
                     text = label,
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontWeight = if (isHighlighted) FontWeight.Bold else FontWeight.SemiBold,
                     color = if (isHighlighted) tint else Color.White.copy(alpha = 0.9f),
                     maxLines = 1,
@@ -1238,6 +1418,7 @@ private fun CockpitTileButton(
 @Composable
 private fun BottomControlsBar(
     state: AssistantState,
+    controlHeight: Dp = 84.dp,
     onOpenKeyboard: () -> Unit,
     onEndChat: () -> Unit,
     onMainActionClick: () -> Unit
@@ -1247,15 +1428,15 @@ private fun BottomControlsBar(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        // 1. Bottom-Left: Type / Keyboard fallback button (68dp)
+        // 1. Bottom-Left: Type / Keyboard fallback button
         Surface(
             onClick = onOpenKeyboard,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(18.dp),
             color = GemDarkSurface,
             border = androidx.compose.foundation.BorderStroke(1.dp, GemCardBorder),
             modifier = Modifier
                 .weight(0.95f)
-                .height(68.dp)
+                .height(controlHeight)
                 .testTag("keyboard_input_button")
         ) {
             Column(
@@ -1266,12 +1447,12 @@ private fun BottomControlsBar(
                     imageVector = Icons.Default.Keyboard,
                     contentDescription = "Type Question",
                     tint = GemCyan,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(26.dp)
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(5.dp))
                 Text(
                     text = "Type",
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White,
                     maxLines = 1
@@ -1279,55 +1460,62 @@ private fun BottomControlsBar(
             }
         }
 
-        // 2. Wide Center Primary Voice Action Button (68dp)
-        val (actionIcon, actionLabel, actionColor) = when (state) {
-            AssistantState.LISTENING -> Triple(Icons.Default.Stop, "Stop Mic", GemEmerald)
-            AssistantState.SPEAKING -> Triple(Icons.Default.Stop, "Interrupt", GemRose)
-            AssistantState.PROCESSING -> Triple(Icons.Default.AutoAwesome, "Cancel", GemCyan)
-            AssistantState.IDLE, AssistantState.ERROR -> Triple(Icons.Default.Mic, "Tap to Speak", GemCyan)
+        // 2. Wide Center Mic Toggle Button: alternates between Green Mic (listening) and Red Slashed Mic (off)
+        val isMicActive = state == AssistantState.LISTENING
+        val micContainerColor = if (isMicActive) GemEmerald.copy(alpha = 0.24f) else GemDarkSurface
+        val micBorderColor = if (isMicActive) GemEmerald else GemRose.copy(alpha = 0.85f)
+        val micIconVector = if (isMicActive) Icons.Default.Mic else Icons.Default.MicOff
+        val micIconTint = if (isMicActive) GemEmerald else GemRose
+        val micLabelColor = if (isMicActive) GemEmerald else Color.White
+        val micA11yDescription = when (state) {
+            AssistantState.LISTENING -> "Mic On, Listening. Tap to stop"
+            AssistantState.SPEAKING -> "Mic Off. Tap to interrupt and listen"
+            AssistantState.PROCESSING -> "Thinking. Tap to cancel"
+            AssistantState.IDLE, AssistantState.ERROR -> "Mic Off. Tap to speak"
         }
 
         Surface(
             onClick = onMainActionClick,
-            shape = RoundedCornerShape(18.dp),
-            color = actionColor.copy(alpha = 0.18f),
-            border = androidx.compose.foundation.BorderStroke(1.5.dp, actionColor),
+            shape = RoundedCornerShape(20.dp),
+            color = micContainerColor,
+            border = androidx.compose.foundation.BorderStroke(2.dp, micBorderColor),
             modifier = Modifier
                 .weight(2.15f)
-                .height(68.dp)
+                .height(controlHeight)
+                .semantics { contentDescription = micA11yDescription }
                 .testTag("main_action_button")
         ) {
-            Row(
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically,
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
                 modifier = Modifier.padding(horizontal = 8.dp)
             ) {
                 Icon(
-                    imageVector = actionIcon,
-                    contentDescription = actionLabel,
-                    tint = actionColor,
-                    modifier = Modifier.size(22.dp)
+                    imageVector = micIconVector,
+                    contentDescription = null,
+                    tint = micIconTint,
+                    modifier = Modifier.size(28.dp)
                 )
-                Spacer(modifier = Modifier.width(6.dp))
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = actionLabel,
-                    color = actionColor,
+                    text = "Mic",
+                    color = micLabelColor,
                     fontWeight = FontWeight.Bold,
-                    fontSize = 14.sp,
+                    fontSize = 15.sp,
                     maxLines = 1
                 )
             }
         }
 
-        // 3. Bottom-Right Corner: Immediate Crimson Hang-Up / End button (68dp, no confirm popup)
+        // 3. Bottom-Right Corner: Immediate Crimson Hang-Up / End button (no confirm popup)
         Surface(
             onClick = onEndChat,
-            shape = RoundedCornerShape(16.dp),
-            color = GemRose.copy(alpha = 0.24f),
+            shape = RoundedCornerShape(18.dp),
+            color = GemRose.copy(alpha = 0.26f),
             border = androidx.compose.foundation.BorderStroke(1.5.dp, GemRose),
             modifier = Modifier
                 .weight(0.95f)
-                .height(68.dp)
+                .height(controlHeight)
                 .testTag("end_chat_bottom_button")
         ) {
             Column(
@@ -1338,12 +1526,12 @@ private fun BottomControlsBar(
                     imageVector = Icons.Default.CallEnd,
                     contentDescription = "End Conversation / Turn Off Mic",
                     tint = GemRose,
-                    modifier = Modifier.size(22.dp)
+                    modifier = Modifier.size(26.dp)
                 )
-                Spacer(modifier = Modifier.height(4.dp))
+                Spacer(modifier = Modifier.height(5.dp))
                 Text(
                     text = "End",
-                    fontSize = 11.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                     color = GemRose,
                     maxLines = 1

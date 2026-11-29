@@ -5,6 +5,7 @@ import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.core.net.toUri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.api.RetrofitClient
@@ -43,6 +44,8 @@ import com.example.notification.NotificationQueueManager
 import com.example.notification.NotificationReplyStore
 import com.example.notification.SpamFilterPreferences
 import com.example.voice.SoundFxManager
+import com.example.voice.SpeechAssistPreferences
+import com.example.voice.SpeechTranscriptProcessor
 import com.example.voice.VoiceGenderPreference
 import com.example.voice.VoiceRecognizer
 import com.example.voice.VoiceSpeaker
@@ -102,6 +105,11 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     val quickContacts: StateFlow<List<QuickContact>> = quickContactsRepo.contacts
     private val _messagingDraft = MutableStateFlow<MessagingDraft?>(null)
     val messagingDraft: StateFlow<MessagingDraft?> = _messagingDraft.asStateFlow()
+
+    // Opt-in Speech Assist mode (stutter & post-stroke accessibility)
+    private val speechAssistPrefs = SpeechAssistPreferences(application)
+    val speechAssistEnabled: StateFlow<Boolean> = speechAssistPrefs.speechAssistEnabled
+    private var rateAutoAdjustedBySpeechAssist = speechAssistPrefs.speechAssistEnabled.value
 
     fun clearCapturedMessages() {
         NotificationQueueManager.clearQueue()
@@ -193,7 +201,9 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     private val _conversationHistory = MutableStateFlow<List<ChatMessage>>(emptyList())
     val conversationHistory: StateFlow<List<ChatMessage>> = _conversationHistory.asStateFlow()
 
-    private val _speechRate = MutableStateFlow(1.05f)
+    private val _speechRate = MutableStateFlow(
+        if (speechAssistPrefs.speechAssistEnabled.value) SPEECH_ASSIST_RATE else DEFAULT_SPEECH_RATE
+    )
     val speechRate: StateFlow<Float> = _speechRate.asStateFlow()
 
     private val _pitch = MutableStateFlow(1.0f)
@@ -215,7 +225,10 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     private var farewellRestoreJob: Job? = null
     private var geminiJob: Job? = null
 
-    private val voiceSpeaker = VoiceSpeaker(application) {
+    private val voiceSpeaker: VoiceSpeaker = VoiceSpeaker(application) {
+        viewModelScope.launch {
+            voiceSpeaker.speechRate = _speechRate.value
+        }
         // When TTS is ready, if permission already granted and hasn't greeted yet
         if (_hasMicPermission.value && !hasGreeted && !_showOnboarding.value) {
             triggerStartupGreeting()
@@ -230,7 +243,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         listener = object : VoiceRecognizer.Callback {
             override fun onReady() {
                 _assistantState.value = AssistantState.LISTENING
-                _statusText.value = "Listening (5s window)…"
+                _statusText.value = if (speechAssistEnabled.value) "Waiting (Speech Assist)…" else "Waiting…"
             }
 
             override fun onSpeechStarted() {
@@ -246,22 +259,23 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             override fun onPartialText(partial: String) {
                 hasDetectedSpeechInTurn = true
                 listeningWatchdogJob?.cancel()
-                _liveTranscript.value = partial
+                _liveTranscript.value = SpeechTranscriptProcessor.cleanDisfluencies(partial)
             }
 
-            override fun onFinalResult(transcription: String) {
+            override fun onFinalResult(transcription: String, candidates: List<String>) {
                 hasDetectedSpeechInTurn = true
                 listeningWatchdogJob?.cancel()
                 _rmsLevel.value = 0f
                 _liveTranscript.value = ""
-                processUserQuestion(transcription)
+                val resolvedTranscript = resolveBestTranscript(transcription, candidates)
+                processUserQuestion(resolvedTranscript)
             }
 
             override fun onError(errorCode: Int, message: String) {
                 listeningWatchdogJob?.cancel()
                 _rmsLevel.value = 0f
                 if (_assistantState.value == AssistantState.LISTENING) {
-                    _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
+                    _statusText.value = "Mic off"
                     _assistantState.value = AssistantState.IDLE
                     audioFocusManager.abandonVoiceFocus()
                 }
@@ -390,6 +404,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
 
     private fun startListeningSequence(dictationMode: Boolean = false) {
         if (!_hasMicPermission.value) return
+        val patientMode = speechAssistEnabled.value
         farewellRestoreJob?.cancel()
         listeningWatchdogJob?.cancel()
         hasDetectedSpeechInTurn = false
@@ -399,11 +414,21 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         radioManager.duck(true)
         soundFx.playListeningCue()
         _assistantState.value = AssistantState.LISTENING
-        _statusText.value = if (dictationMode) "Dictating message…" else "Listening (5s window)…"
+        _statusText.value = when {
+            dictationMode && patientMode -> "Waiting for dictation (Speech Assist)…"
+            dictationMode -> "Dictating message…"
+            patientMode -> "Waiting (Speech Assist)…"
+            else -> "Waiting…"
+        }
         _liveTranscript.value = ""
-        voiceRecognizer.startListening(dictationMode = dictationMode)
+        voiceRecognizer.startListening(dictationMode = dictationMode, patientMode = patientMode)
 
-        val timeoutMs = if (dictationMode) DICTATION_SILENCE_TIMEOUT_MS else LISTENING_SILENCE_TIMEOUT_MS
+        val timeoutMs = when {
+            patientMode && dictationMode -> PATIENT_DICTATION_SILENCE_TIMEOUT_MS
+            patientMode -> PATIENT_LISTENING_SILENCE_TIMEOUT_MS
+            dictationMode -> DICTATION_SILENCE_TIMEOUT_MS
+            else -> LISTENING_SILENCE_TIMEOUT_MS
+        }
         listeningWatchdogJob = viewModelScope.launch {
             delay(timeoutMs)
             if (_assistantState.value == AssistantState.LISTENING && !hasDetectedSpeechInTurn) {
@@ -411,27 +436,15 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 _rmsLevel.value = 0f
                 _liveTranscript.value = ""
                 _assistantState.value = AssistantState.IDLE
-                _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
+                _statusText.value = "Mic off"
                 audioFocusManager.abandonVoiceFocus()
             }
         }
     }
 
-    fun onGemOrbClicked() {
+    fun onMicToggleClicked() {
         when (_assistantState.value) {
-            AssistantState.LISTENING -> {
-                listeningWatchdogJob?.cancel()
-                voiceRecognizer.stopListening()
-                if (_liveTranscript.value.isNotBlank()) {
-                    processUserQuestion(_liveTranscript.value)
-                } else {
-                    voiceRecognizer.cancel()
-                    _rmsLevel.value = 0f
-                    _assistantState.value = AssistantState.IDLE
-                    _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
-                    audioFocusManager.abandonVoiceFocus()
-                }
-            }
+            AssistantState.LISTENING -> finishListeningEarly()
             AssistantState.SPEAKING -> {
                 voiceSpeaker.stop()
                 startListeningSequence()
@@ -440,7 +453,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 geminiJob?.cancel()
                 geminiJob = null
                 _assistantState.value = AssistantState.IDLE
-                _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
+                _statusText.value = "Mic off"
                 audioFocusManager.abandonVoiceFocus()
             }
             AssistantState.IDLE, AssistantState.ERROR -> {
@@ -449,8 +462,68 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun finishListeningEarly() {
+        if (_assistantState.value != AssistantState.LISTENING) return
+        listeningWatchdogJob?.cancel()
+        voiceRecognizer.stopListening()
+        val buffered = SpeechTranscriptProcessor.cleanDisfluencies(_liveTranscript.value)
+        if (buffered.isNotBlank()) {
+            _liveTranscript.value = ""
+            _rmsLevel.value = 0f
+            processUserQuestion(buffered)
+        } else {
+            voiceRecognizer.cancel()
+            _rmsLevel.value = 0f
+            _assistantState.value = AssistantState.IDLE
+            _statusText.value = "Mic off"
+            audioFocusManager.abandonVoiceFocus()
+        }
+    }
+
+    fun onGemOrbClicked() = onMicToggleClicked()
+
+    private fun resolveBestTranscript(primary: String, candidates: List<String>): String {
+        val activeDraft = _messagingDraft.value
+        val assistOn = speechAssistEnabled.value
+        // During free-form message/recipient dictation, preserve spoken content after light disfluency cleanup
+        if (activeDraft != null && activeDraft.stage != ComposeStage.AWAITING_CONFIRMATION) {
+            return SpeechTranscriptProcessor.cleanDisfluencies(primary)
+        }
+        return SpeechTranscriptProcessor.selectBestTranscriptCandidate(
+            candidates = candidates.ifEmpty { listOf(primary) },
+            speechAssistEnabled = assistOn,
+            commandMatcher = { candidate -> matchesKnownLocalCommand(candidate) }
+        )
+    }
+
+    private fun matchesKnownLocalCommand(rawCandidate: String): Boolean {
+        val normalized = rawCandidate.trim().lowercase(Locale.US).replace(Regex("""[^a-z0-9\s]"""), "")
+        if (normalized.isBlank()) return false
+        val activeDraft = _messagingDraft.value
+        if (activeDraft?.stage == ComposeStage.AWAITING_CONFIRMATION) {
+            val confirmWord = SpeechTranscriptProcessor.normalizeConfirmationInput(normalized, speechAssistEnabled.value)
+            if (LocalMessagingParser.detectConfirmationAction(confirmWord) != null) return true
+            if (detectDraftChannelSwitch(normalized) != null) return true
+        }
+        return LocalCommandParser.isExitCommand(normalized) ||
+            LocalCommandParser.detectVoiceGenderCommand(normalized) != null ||
+            LocalCommandParser.isMessageSummaryCommand(normalized) ||
+            LocalMessagingParser.parseReplyCommand(rawCandidate) != null ||
+            LocalMessagingParser.parseNewMessageCommand(rawCandidate, quickContacts.value) != null ||
+            LocalCommandParser.isStopAudioCommand(normalized) ||
+            LocalCommandParser.matchPlayStationCommand(
+                normalized,
+                podcastPreferences.preferredPodcasts.value,
+                DefaultRadioStations.PRESET_STATIONS
+            ) != null ||
+            LocalCommandParser.detectSeekDeltaMs(normalized) != null ||
+            LocalCommandParser.detectEpisodeNavCommand(normalized) != null ||
+            LocalCommandParser.detectSleepTimerCommand(normalized) != null ||
+            LocalCommandParser.extractExplicitGoogleSearch(rawCandidate) != null
+    }
+
     fun processUserQuestion(rawQuestion: String) {
-        val question = rawQuestion.trim().take(MAX_QUERY_LENGTH)
+        val question = SpeechTranscriptProcessor.cleanDisfluencies(rawQuestion).take(MAX_QUERY_LENGTH)
         if (question.isBlank()) return
 
         val normalized = question.lowercase(Locale.US).replace(Regex("""[^a-z0-9\s]"""), "")
@@ -714,7 +787,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 val encoded = URLEncoder.encode(query, "UTF-8")
                 val browserIntent = Intent(
                     Intent.ACTION_VIEW,
-                    Uri.parse("https://www.google.com/search?q=$encoded")
+                    "https://www.google.com/search?q=$encoded".toUri()
                 ).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
@@ -747,14 +820,14 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             onDone = {
                 viewModelScope.launch {
                     _assistantState.value = AssistantState.IDLE
-                    _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
+                    _statusText.value = "Mic off"
                     audioFocusManager.abandonVoiceFocus()
                 }
             },
             onError = {
                 viewModelScope.launch {
                     _assistantState.value = AssistantState.IDLE
-                    _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
+                    _statusText.value = "Mic off"
                     audioFocusManager.abandonVoiceFocus()
                 }
             }
@@ -934,7 +1007,11 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                     }
                     return
                 }
-                when (LocalMessagingParser.detectConfirmationAction(normalized)) {
+                val confirmNormalized = SpeechTranscriptProcessor.normalizeConfirmationInput(
+                    normalized,
+                    speechAssistEnabled.value
+                )
+                when (LocalMessagingParser.detectConfirmationAction(confirmNormalized)) {
                     ConfirmationAction.SEND -> confirmAndSendDraft(getApplication())
                     ConfirmationAction.EDIT -> {
                         val updated = draft.copy(stage = ComposeStage.DICTATING_BODY, messageBody = "")
@@ -966,7 +1043,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                         speakResponse("Message cancelled.")
                     }
                     null -> {
-                        if (LocalCommandParser.isExitCommand(normalized)) {
+                        if (LocalCommandParser.isExitCommand(confirmNormalized)) {
                             _messagingDraft.value = null
                             endChat(spokenFarewell = true)
                         } else {
@@ -981,7 +1058,11 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 }
             }
             ComposeStage.DICTATING_BODY -> {
-                val action = LocalMessagingParser.detectConfirmationAction(normalized)
+                val confirmNormalized = SpeechTranscriptProcessor.normalizeConfirmationInput(
+                    normalized,
+                    speechAssistEnabled.value
+                )
+                val action = LocalMessagingParser.detectConfirmationAction(confirmNormalized)
                 if (action == ConfirmationAction.CANCEL) {
                     _messagingDraft.value = null
                     _spokenAnswer.value = "Message cancelled."
@@ -1015,14 +1096,18 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 speakAndListen(buildConfirmationPrompt(updated), dictationMode = false)
             }
             ComposeStage.NEEDS_RECIPIENT -> {
-                val action = LocalMessagingParser.detectConfirmationAction(normalized)
+                val confirmNormalized = SpeechTranscriptProcessor.normalizeConfirmationInput(
+                    normalized,
+                    speechAssistEnabled.value
+                )
+                val action = LocalMessagingParser.detectConfirmationAction(confirmNormalized)
                 if (action == ConfirmationAction.CANCEL) {
                     _messagingDraft.value = null
                     _spokenAnswer.value = "Message cancelled."
                     speakResponse("Message cancelled.")
                     return
                 }
-                if (LocalCommandParser.isExitCommand(normalized)) {
+                if (LocalCommandParser.isExitCommand(confirmNormalized)) {
                     _messagingDraft.value = null
                     endChat(spokenFarewell = true)
                     return
@@ -1425,7 +1510,21 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         speakResponse(text)
     }
 
+    fun setSpeechAssistEnabled(enabled: Boolean) {
+        speechAssistPrefs.setSpeechAssistEnabled(enabled)
+        if (enabled) {
+            if (_speechRate.value >= 1.0f) {
+                setSpeechRate(SPEECH_ASSIST_RATE)
+                rateAutoAdjustedBySpeechAssist = true
+            }
+        } else if (rateAutoAdjustedBySpeechAssist) {
+            setSpeechRate(DEFAULT_SPEECH_RATE)
+            rateAutoAdjustedBySpeechAssist = false
+        }
+    }
+
     fun setSpeechRate(rate: Float) {
+        rateAutoAdjustedBySpeechAssist = false
         _speechRate.value = rate
         voiceSpeaker.speechRate = rate
     }
@@ -1444,7 +1543,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         _currentQuestion.value = ""
         _spokenAnswer.value = ""
         _pendingGoogleSearchQuery.value = null
-        _statusText.value = "History cleared. Tap to speak."
+        _statusText.value = "Mic off"
     }
 
     fun endChat(spokenFarewell: Boolean = true) {
@@ -1465,7 +1564,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         _pendingGoogleSearchQuery.value = null
         _messagingDraft.value = null
         _assistantState.value = AssistantState.IDLE
-        _statusText.value = "Mic off · Tap Speak, Gem, or Hey Google"
+        _statusText.value = "Mic off"
         soundFx.playShutdownCue()
 
         if (spokenFarewell && voiceSpeaker.isReady) {
@@ -1540,6 +1639,10 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     companion object {
         const val LISTENING_SILENCE_TIMEOUT_MS = 5_000L
         const val DICTATION_SILENCE_TIMEOUT_MS = 8_000L
+        const val PATIENT_LISTENING_SILENCE_TIMEOUT_MS = 10_000L
+        const val PATIENT_DICTATION_SILENCE_TIMEOUT_MS = 12_000L
+        const val DEFAULT_SPEECH_RATE = 1.05f
+        const val SPEECH_ASSIST_RATE = 0.88f
         const val MAX_QUERY_LENGTH = 1500
     }
 }

@@ -19,7 +19,7 @@ class VoiceRecognizer(
         fun onSpeechStarted()
         fun onRmsChanged(rmsDb: Float)
         fun onPartialText(partial: String)
-        fun onFinalResult(transcription: String)
+        fun onFinalResult(transcription: String, candidates: List<String> = listOf(transcription))
         fun onError(errorCode: Int, message: String)
     }
 
@@ -75,7 +75,7 @@ class VoiceRecognizer(
                 isListening = false
                 val message = when (error) {
                     SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected. Please speak clearly."
-                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Silence timeout. Tap the Gem to speak."
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "Silence timeout. Tap Mic to speak."
                     SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
                     SpeechRecognizer.ERROR_CLIENT -> "Speech recognition client error."
                     SpeechRecognizer.ERROR_NETWORK -> "Network error during speech recognition."
@@ -92,9 +92,11 @@ class VoiceRecognizer(
             override fun onResults(results: Bundle?) {
                 isListening = false
                 val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                val text = matches?.firstOrNull()?.trim()
+                    ?.mapNotNull { it?.trim()?.takeIf(String::isNotBlank) }
+                    .orEmpty()
+                val text = matches.firstOrNull()
                 if (!text.isNullOrBlank()) {
-                    listener.onFinalResult(text)
+                    listener.onFinalResult(text, matches)
                 } else {
                     listener.onError(SpeechRecognizer.ERROR_NO_MATCH, "No words recognized.")
                 }
@@ -112,15 +114,25 @@ class VoiceRecognizer(
         }
     }
 
-    fun startListening(dictationMode: Boolean = false) {
+    fun startListening(dictationMode: Boolean = false, patientMode: Boolean = false) {
         mainHandler.post {
             try {
                 if (speechRecognizer == null) {
                     initRecognizer()
                 }
 
-                val completeSilenceMs = if (dictationMode) 3800L else 2500L
-                val possibleSilenceMs = if (dictationMode) 2800L else 2000L
+                val completeSilenceMs = when {
+                    patientMode && dictationMode -> 9000L
+                    patientMode -> 7500L
+                    dictationMode -> 3800L
+                    else -> 2500L
+                }
+                val possibleSilenceMs = when {
+                    patientMode && dictationMode -> 6500L
+                    patientMode -> 5500L
+                    dictationMode -> 2800L
+                    else -> 2000L
+                }
 
                 val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                     putExtra(

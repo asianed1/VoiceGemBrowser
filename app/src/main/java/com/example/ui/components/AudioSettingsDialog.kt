@@ -44,11 +44,14 @@ import com.example.ui.theme.GemDarkSurface
 import com.example.ui.theme.GemViolet
 import com.example.ui.theme.TextSecondaryLight
 import com.example.voice.VoiceGenderPreference
+import java.util.Locale
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
+import androidx.compose.material.icons.filled.AccessibilityNew
 import androidx.compose.material.icons.filled.Mic
+import com.example.ui.theme.GemEmerald
 
 @Composable
 fun AudioSettingsDialog(
@@ -58,6 +61,8 @@ fun AudioSettingsDialog(
     onSpeechRateChange: (Float) -> Unit,
     pitch: Float,
     onPitchChange: (Float) -> Unit,
+    speechAssistEnabled: Boolean,
+    onSpeechAssistChange: (Boolean) -> Unit,
     onTestVoice: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -119,10 +124,72 @@ fun AudioSettingsDialog(
                             )
                         }
                         Text(
-                            text = "Microphone opens for 5s on launch, then stays OFF after replies to protect privacy and save battery. Tap Speak, tap the Gem, or say \"Hey Google, open VoiceGem\" anytime.",
+                            text = "Microphone opens briefly on launch, then stays OFF after replies to protect privacy and save battery. Tap the Mic button or say \"Hey Google, open VoiceGem\" anytime.",
                             color = TextSecondaryLight,
                             fontSize = 12.sp,
                             lineHeight = 16.sp
+                        )
+                    }
+                }
+
+                // Opt-in Speech Assist (Stutter & Post-Stroke Recovery)
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            if (speechAssistEnabled) GemEmerald.copy(alpha = 0.14f) else GemDarkCard,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (speechAssistEnabled) GemEmerald.copy(alpha = 0.6f) else Color.White.copy(alpha = 0.15f),
+                            RoundedCornerShape(14.dp)
+                        )
+                        .padding(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Default.AccessibilityNew,
+                                    contentDescription = null,
+                                    tint = if (speechAssistEnabled) GemEmerald else GemCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Speech Assist (Stutter & Recovery)",
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                    fontSize = 13.sp
+                                )
+                            }
+                            Text(
+                                text = "Extends pause tolerance up to 10s, adds a Done button while listening, filters repetitions, and slows readbacks to 0.88x.",
+                                color = TextSecondaryLight,
+                                fontSize = 11.sp,
+                                lineHeight = 15.sp
+                            )
+                        }
+                        Switch(
+                            checked = speechAssistEnabled,
+                            onCheckedChange = onSpeechAssistChange,
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = Color.Black,
+                                checkedTrackColor = GemEmerald,
+                                uncheckedThumbColor = Color.White,
+                                uncheckedTrackColor = GemDarkSurface
+                            ),
+                            modifier = Modifier.testTag("speech_assist_switch")
                         )
                     }
                 }
@@ -220,7 +287,7 @@ fun AudioSettingsDialog(
                             fontSize = 14.sp
                         )
                         Text(
-                            text = String.format("%.2fx", speechRate),
+                            text = String.format(Locale.US, "%.2fx", speechRate),
                             color = GemCyan,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
@@ -229,7 +296,7 @@ fun AudioSettingsDialog(
                     Slider(
                         value = speechRate,
                         onValueChange = onSpeechRateChange,
-                        valueRange = 0.75f..1.4f,
+                        valueRange = 0.65f..1.4f,
                         colors = SliderDefaults.colors(
                             thumbColor = GemCyan,
                             activeTrackColor = GemCyan,
@@ -251,7 +318,7 @@ fun AudioSettingsDialog(
                             fontSize = 14.sp
                         )
                         Text(
-                            text = String.format("%.2fx", pitch),
+                            text = String.format(Locale.US, "%.2fx", pitch),
                             color = GemViolet,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold
