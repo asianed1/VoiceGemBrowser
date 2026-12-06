@@ -7,11 +7,16 @@ import com.example.data.model.GeminiContent
 import com.example.data.model.GeminiGenerationConfig
 import com.example.data.model.GeminiPart
 import com.example.data.model.GeminiRequest
+import com.example.data.model.GeminiResponse
+import com.example.data.model.GeminiThinkingConfig
 import com.example.data.model.MessageSender
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import okhttp3.ResponseBody
 import retrofit2.HttpException
 import java.io.IOException
 import java.net.SocketTimeoutException
@@ -29,6 +34,7 @@ class GeminiApiException(
 class GeminiRepository {
 
     private val apiService = RetrofitClient.service
+    private val responseAdapter = RetrofitClient.moshi.adapter(GeminiResponse::class.java)
 
     private val systemInstruction = GeminiContent(
         parts = listOf(
@@ -50,52 +56,57 @@ class GeminiRepository {
         )
     )
 
+    internal fun buildRequest(
+        userPrompt: String,
+        history: List<ChatMessage>
+    ): GeminiRequest {
+        val contents = mutableListOf<GeminiContent>()
+        val recentHistory = history.takeLast(8)
+        for (message in recentHistory) {
+            val role = if (message.sender == MessageSender.USER) "user" else "model"
+            contents.add(
+                GeminiContent(
+                    role = role,
+                    parts = listOf(GeminiPart(text = message.text))
+                )
+            )
+        }
+
+        contents.add(
+            GeminiContent(
+                role = "user",
+                parts = listOf(GeminiPart(text = userPrompt))
+            )
+        )
+
+        return GeminiRequest(
+            contents = contents,
+            systemInstruction = systemInstruction,
+            generationConfig = GeminiGenerationConfig(
+                temperature = null,
+                topP = null,
+                topK = null,
+                maxOutputTokens = 2048,
+                thinkingConfig = GeminiThinkingConfig(thinkingLevel = "low")
+            )
+        )
+    }
+
     suspend fun getConversationalAnswer(
         userPrompt: String,
         history: List<ChatMessage>,
         apiKeyOverride: String? = null
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
-            val apiKey = if (!apiKeyOverride.isNullOrBlank()) apiKeyOverride else BuildConfig.GEMINI_API_KEY
-            if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") {
-                return@withContext Result.failure(
+            val apiKey = resolveApiKeyOrNull(apiKeyOverride)
+                ?: return@withContext Result.failure(
                     GeminiApiException(
                         message = "Gemini API access requires a key. Set your key in Settings.",
                         isDailyQuotaExhausted = false
                     )
                 )
-            }
 
-            // Build multi-turn context (last 8 messages for focused context)
-            val contents = mutableListOf<GeminiContent>()
-            val recentHistory = history.takeLast(8)
-            for (message in recentHistory) {
-                val role = if (message.sender == MessageSender.USER) "user" else "model"
-                contents.add(
-                    GeminiContent(
-                        role = role,
-                        parts = listOf(GeminiPart(text = message.text))
-                    )
-                )
-            }
-
-            // Add current question
-            contents.add(
-                GeminiContent(
-                    role = "user",
-                    parts = listOf(GeminiPart(text = userPrompt))
-                )
-            )
-
-            val request = GeminiRequest(
-                contents = contents,
-                systemInstruction = systemInstruction,
-                generationConfig = GeminiGenerationConfig(
-                    temperature = 0.7f,
-                    topP = 0.95f,
-                    maxOutputTokens = 1000
-                )
-            )
+            val request = buildRequest(userPrompt, history)
 
             val response = executeWithFastFailRetry {
                 apiService.generateContent(apiKey = apiKey, request = request)
@@ -115,13 +126,7 @@ class GeminiRepository {
                 )
             }
 
-            val rawText = response.candidates
-                ?.firstOrNull()
-                ?.content
-                ?.parts
-                ?.firstOrNull()
-                ?.text
-
+            val rawText = extractVisibleText(response)
             if (rawText.isNullOrBlank()) {
                 return@withContext Result.failure(
                     GeminiApiException("VoiceGem received an empty response.")
@@ -137,6 +142,150 @@ class GeminiRepository {
         } catch (e: Exception) {
             Result.failure(classifyException(e))
         }
+    }
+
+    /**
+     * Streams a Gemini 4 Hydrogen response over SSE (`alt=sse`), emitting clean spoken sentences
+     * incrementally so local Android TTS speaks Sentence 1 right away while the rest generates.
+     */
+    suspend fun streamConversationalAnswer(
+        userPrompt: String,
+        history: List<ChatMessage>,
+        apiKeyOverride: String? = null,
+        onPartialTextUpdate: suspend (fullTextSoFar: String) -> Unit = {},
+        onSentenceReady: suspend (sentence: String, sentenceIndex: Int, fullTextSoFar: String) -> Unit = { _, _, _ -> }
+    ): Result<String> = withContext(Dispatchers.IO) {
+        try {
+            val apiKey = resolveApiKeyOrNull(apiKeyOverride)
+                ?: return@withContext Result.failure(
+                    GeminiApiException(
+                        message = "Gemini API access requires a key. Set your key in Settings.",
+                        isDailyQuotaExhausted = false
+                    )
+                )
+
+            val request = buildRequest(userPrompt, history)
+
+            // Retry only HTTP handshake failures before streaming begins
+            val httpResponse = executeWithFastFailRetry {
+                val resp = apiService.streamGenerateContent(apiKey = apiKey, request = request)
+                if (!resp.isSuccessful) {
+                    throw HttpException(resp)
+                }
+                resp
+            }
+
+            val body: ResponseBody = httpResponse.body()
+                ?: return@withContext Result.failure(GeminiApiException("Empty streaming response body."))
+
+            val rawAccumulated = StringBuilder()
+            val sentenceBuffer = SentenceStreamBuffer { chunk -> cleanTextForSpeech(chunk) }
+            var emittedCount = 0
+
+            body.use { responseBody ->
+                responseBody.charStream().buffered().use { reader ->
+                    val eventPayload = StringBuilder()
+
+                    suspend fun dispatchEventIfPresent() {
+                        val payloadStr = eventPayload.toString().trim()
+                        eventPayload.clear()
+                        if (payloadStr.isEmpty() || payloadStr == "[DONE]") return
+
+                        val chunk = parseSseChunk(payloadStr) ?: return
+                        if (chunk.error != null) {
+                            val errCode = chunk.error.code
+                            val errMsg = chunk.error.message ?: "Gemini stream error $errCode"
+                            throw GeminiApiException(
+                                message = errMsg,
+                                httpCode = errCode,
+                                isRateLimit = errCode == 429,
+                                isDailyQuotaExhausted = isDailyLimitMessage(errMsg)
+                            )
+                        }
+
+                        val deltaText = extractVisibleText(chunk) ?: return
+                        if (deltaText.isEmpty()) return
+
+                        rawAccumulated.append(deltaText)
+                        val cleanSoFar = cleanTextForSpeech(rawAccumulated.toString())
+                        if (cleanSoFar.isNotBlank()) {
+                            onPartialTextUpdate(cleanSoFar)
+                        }
+
+                        val readySentences = sentenceBuffer.append(deltaText)
+                        for (sentence in readySentences) {
+                            onSentenceReady(sentence, emittedCount, cleanSoFar)
+                            emittedCount++
+                        }
+                    }
+
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val line = reader.readLine() ?: break
+                        if (line.isBlank()) {
+                            dispatchEventIfPresent()
+                        } else if (line.startsWith("data:")) {
+                            val jsonPart = line.removePrefix("data:").trimStart()
+                            if (eventPayload.isNotEmpty()) {
+                                eventPayload.append('\n')
+                            }
+                            eventPayload.append(jsonPart)
+                        }
+                    }
+
+                    // Handle final event if stream ended without a trailing blank line
+                    dispatchEventIfPresent()
+                }
+            }
+
+            val fullClean = cleanTextForSpeech(rawAccumulated.toString())
+            val remainder = sentenceBuffer.flushRemainder()
+            if (!remainder.isNullOrBlank()) {
+                onSentenceReady(remainder, emittedCount, fullClean)
+            }
+
+            if (fullClean.isBlank()) {
+                return@withContext Result.failure(
+                    GeminiApiException("VoiceGem received an empty streamed response.")
+                )
+            }
+
+            onPartialTextUpdate(fullClean)
+            Result.success(fullClean)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: GeminiApiException) {
+            Result.failure(e)
+        } catch (e: Exception) {
+            Result.failure(classifyException(e))
+        }
+    }
+
+    internal fun parseSseChunk(jsonPayload: String): GeminiResponse? {
+        return try {
+            responseAdapter.fromJson(jsonPayload)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    internal fun extractVisibleText(response: GeminiResponse): String? {
+        val parts = response.candidates
+            ?.firstOrNull()
+            ?.content
+            ?.parts
+            ?: return null
+
+        val visible = parts
+            .filter { it.thought != true && !it.text.isNullOrEmpty() }
+            .joinToString(separator = "") { it.text.orEmpty() }
+
+        return visible.takeIf { it.isNotEmpty() }
+    }
+
+    private fun resolveApiKeyOrNull(apiKeyOverride: String?): String? {
+        val apiKey = if (!apiKeyOverride.isNullOrBlank()) apiKeyOverride else BuildConfig.GEMINI_API_KEY
+        return if (apiKey.isBlank() || apiKey == "MY_GEMINI_API_KEY") null else apiKey
     }
 
     /**

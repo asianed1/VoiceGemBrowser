@@ -161,6 +161,10 @@ fun VoiceGemScreen(
     val pendingGoogleSearchQuery by viewModel.pendingGoogleSearchQuery.collectAsState()
     val messagingDraft by viewModel.messagingDraft.collectAsState()
     val quickContacts by viewModel.quickContacts.collectAsState()
+    val localMusicFolderName by viewModel.localMusicFolderName.collectAsState()
+    val localMusicFolderUri by viewModel.localMusicFolderUri.collectAsState()
+    val localMusicTracks by viewModel.localMusicTracks.collectAsState()
+    val isLocalMusicScanning by viewModel.isLocalMusicScanning.collectAsState()
 
     var showHistorySheet by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
@@ -182,6 +186,15 @@ fun VoiceGemScreen(
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
     ) { _ -> }
+
+    // Zero-permission SAF folder picker pre-targeted at the user's Music directory
+    val musicFolderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { selectedTreeUri ->
+        if (selectedTreeUri != null) {
+            viewModel.onMusicFolderPicked(selectedTreeUri)
+        }
+    }
 
     fun ensurePlaybackNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -239,7 +252,9 @@ fun VoiceGemScreen(
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold,
                                     color = Color.White,
-                                    maxLines = 1
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
                                 )
                                 Box(
                                     modifier = Modifier
@@ -247,6 +262,7 @@ fun VoiceGemScreen(
                                         .background(GemCyan.copy(alpha = 0.16f))
                                         .border(1.dp, GemCyan.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
                                         .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .semantics(mergeDescendants = true) {}
                                         .testTag("app_version_badge")
                                 ) {
                                     Text(
@@ -254,7 +270,8 @@ fun VoiceGemScreen(
                                         fontSize = 10.sp,
                                         fontWeight = FontWeight.Bold,
                                         color = GemCyan,
-                                        maxLines = 1
+                                        maxLines = 1,
+                                        softWrap = false
                                     )
                                 }
                             }
@@ -847,6 +864,12 @@ fun VoiceGemScreen(
             durationMs = durationMs,
             sleepTimerRemainingSec = sleepTimerRemainingSec,
             sleepAtEndOfEpisode = sleepAtEndOfEpisode,
+            localMusicFolderName = localMusicFolderName,
+            hasLocalMusicFolder = !localMusicFolderUri.isNullOrBlank(),
+            localMusicTracks = localMusicTracks,
+            isLocalMusicScanning = isLocalMusicScanning,
+            isUsbDacConnected = carAudioStatus.isUsbDacConnected,
+            usbPcmDetail = carAudioStatus.usbPcmDetail,
             onSelectStation = { station ->
                 ensurePlaybackNotificationPermission()
                 viewModel.playRadioStation(station)
@@ -871,6 +894,16 @@ fun VoiceGemScreen(
             },
             onResetPodcastSlot = { slotNum ->
                 viewModel.resetPodcastSlot(slotNum)
+            },
+            onPickLocalMusicFolder = {
+                musicFolderPickerLauncher.launch(com.example.media.LocalMusicRepository.MUSIC_FOLDER_INITIAL_URI)
+            },
+            onRescanLocalMusicFolder = {
+                viewModel.rescanLocalMusicFolder()
+            },
+            onPlayLocalMusicTrack = { trackIdx ->
+                ensurePlaybackNotificationPermission()
+                viewModel.playLocalMusicTrack(trackIdx)
             },
             onDismiss = { showRadioSheet = false }
         )

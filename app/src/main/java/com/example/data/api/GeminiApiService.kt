@@ -8,20 +8,36 @@ import com.example.security.SecureKeyStoreHelper
 import com.squareup.moshi.Moshi
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.ResponseBody
 import okhttp3.logging.HttpLoggingInterceptor
+import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
 import retrofit2.http.Body
 import retrofit2.http.Header
 import retrofit2.http.POST
+import retrofit2.http.Query
+import retrofit2.http.Streaming
 import java.util.concurrent.TimeUnit
 
 interface GeminiApiService {
-    @POST("v1beta/models/gemini-3.5-flash:generateContent")
+    @POST("v1beta/models/$GEMINI_MODEL_ID:generateContent")
     suspend fun generateContent(
         @Header("x-goog-api-key") apiKey: String,
         @Body request: GeminiRequest
     ): GeminiResponse
+
+    @Streaming
+    @POST("v1beta/models/$GEMINI_MODEL_ID:streamGenerateContent")
+    suspend fun streamGenerateContent(
+        @Header("x-goog-api-key") apiKey: String,
+        @Body request: GeminiRequest,
+        @Query("alt") alt: String = "sse"
+    ): Response<ResponseBody>
+
+    companion object {
+        const val GEMINI_MODEL_ID = "gemini-4-hydrogen"
+    }
 }
 
 object RetrofitClient {
@@ -68,7 +84,7 @@ object RetrofitClient {
         .addInterceptor(loggingInterceptor)
         .build()
 
-    private val moshi: Moshi = Moshi.Builder().build()
+    internal val moshi: Moshi = Moshi.Builder().build()
 
     val service: GeminiApiService by lazy {
         Retrofit.Builder()

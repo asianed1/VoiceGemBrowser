@@ -20,6 +20,8 @@ import com.example.media.BluetoothCarAudioManager
 import com.example.media.CarAudioRoutingMode
 import com.example.media.CarAudioStatus
 import com.example.media.DefaultRadioStations
+import com.example.media.LocalAudioTrack
+import com.example.media.LocalMusicRepository
 import com.example.media.PodcastEpisode
 import com.example.media.PodcastPreferences
 import com.example.media.RadioServiceBridge
@@ -77,8 +79,21 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     val podcastPreferences = PodcastPreferences(application)
     val preferredPodcasts: StateFlow<List<RadioStation>> = podcastPreferences.preferredPodcasts
 
-    // Radio stream and audio focus
-    val radioManager = RadioStreamManager(application, podcastPreferences)
+    // Local Music Folder Repository (Zero-Permission SAF targeted at /Music)
+    val localMusicRepo = LocalMusicRepository(application)
+    val localMusicFolderUri: StateFlow<String?> = localMusicRepo.selectedFolderUri
+    val localMusicFolderName: StateFlow<String> = localMusicRepo.folderDisplayName
+    val localMusicTracks: StateFlow<List<LocalAudioTrack>> = localMusicRepo.tracks
+    val isLocalMusicScanning: StateFlow<Boolean> = localMusicRepo.isScanning
+
+    // Radio stream, local music, and audio focus
+    val radioManager: RadioStreamManager = RadioStreamManager(
+        context = application,
+        podcastPreferences = podcastPreferences,
+        preferredOutputDeviceProvider = { isLossless ->
+            bluetoothCarManager.getPreferredUsbOutputDevice(preferForLossless = isLossless)
+        }
+    )
     val isRadioPlaying: StateFlow<Boolean> = radioManager.isPlaying
     val isRadioLoading: StateFlow<Boolean> = radioManager.isLoading
     val currentRadioStation: StateFlow<RadioStation?> = radioManager.currentStation
@@ -150,14 +165,17 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         }
     )
 
-    // Bluetooth Car Stereo & Audio Routing Manager
-    val bluetoothCarManager = BluetoothCarAudioManager(
+    // Bluetooth Car Stereo & USB-C PCM Audio Routing Manager
+    val bluetoothCarManager: BluetoothCarAudioManager = BluetoothCarAudioManager(
         context = application,
         onBecomingNoisy = {
             audioFocusManager.onMediaManuallyPaused()
             radioManager.pause()
             voiceSpeaker.stop()
-            _statusText.value = "Car audio disconnected. Playback paused."
+            _statusText.value = "Car / USB audio disconnected. Playback paused."
+        },
+        onPreferredOutputChanged = { usbDevice, _ ->
+            radioManager.applyPreferredOutputDevice(usbDevice)
         }
     )
     val carAudioStatus: StateFlow<CarAudioStatus> = bluetoothCarManager.status
@@ -173,6 +191,11 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         RadioServiceBridge.onNextEpisode = { nextPodcastEpisode() }
         RadioServiceBridge.onPreviousEpisode = { previousPodcastEpisode() }
         RadioServiceBridge.onSeekTo = { posMs -> seekRadioTo(posMs) }
+        if (localMusicRepo.hasConfiguredFolder()) {
+            viewModelScope.launch {
+                localMusicRepo.rescanSelectedFolder()
+            }
+        }
     }
 
     val userProfile: StateFlow<UserProfile> = userManager.userProfile
@@ -511,6 +534,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             LocalMessagingParser.parseReplyCommand(rawCandidate) != null ||
             LocalMessagingParser.parseNewMessageCommand(rawCandidate, quickContacts.value) != null ||
             LocalCommandParser.isStopAudioCommand(normalized) ||
+            LocalCommandParser.isPlayLocalMusicCommand(normalized, localMusicTracks.value.isNotEmpty()) ||
             LocalCommandParser.matchPlayStationCommand(
                 normalized,
                 podcastPreferences.preferredPodcasts.value,
@@ -600,6 +624,23 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
+        if (LocalCommandParser.isPlayLocalMusicCommand(normalized, localMusicTracks.value.isNotEmpty())) {
+            _currentQuestion.value = question
+            val tracks = localMusicTracks.value
+            if (tracks.isNotEmpty()) {
+                playLocalMusicTrack(0)
+                val folderName = localMusicFolderName.value
+                val msg = "Playing ${tracks.size} audio tracks from your $folderName folder."
+                _spokenAnswer.value = msg
+                speakResponse(msg)
+            } else {
+                val msg = "No local Music folder has been linked yet. Open Radio and select the Local Music tab to pick your Music folder."
+                _spokenAnswer.value = msg
+                speakResponse(msg)
+            }
+            return
+        }
+
         val podcastSlots = podcastPreferences.preferredPodcasts.value
         val presets = DefaultRadioStations.PRESET_STATIONS
         val matchedStation = LocalCommandParser.matchPlayStationCommand(normalized, podcastSlots, presets)
@@ -661,14 +702,22 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        // 5. 100% Local Bluetooth Car Stereo Status Commands
-        if (normalized.contains("bluetooth") || normalized.contains("car stereo") || normalized.contains("car audio")) {
+        // 5. 100% Local Bluetooth Car Stereo & USB-C PCM Status Commands
+        if (normalized.contains("bluetooth") || normalized.contains("car stereo") || normalized.contains("car audio") || normalized.contains("usb audio") || normalized.contains("usb dac")) {
             _currentQuestion.value = question
             val status = carAudioStatus.value
-            val response = if (status.isConnected) {
-                "Your vehicle is connected to ${status.deviceName}. All spoken voice answers and radio streams will play through your car stereo speakers."
-            } else {
-                "No Bluetooth car stereo is currently connected. VoiceGem is playing through your phone speaker."
+            val response = when {
+                status.isUsbDacConnected && status.routingMode == CarAudioRoutingMode.USB_C_PCM -> {
+                    val dacName = status.usbDeviceName ?: "USB-C Aux DAC"
+                    val pcm = status.usbPcmDetail ?: "PCM audio"
+                    "Connected to $dacName using USB-C $pcm output for your Aux stereo."
+                }
+                status.isConnected -> {
+                    "Your vehicle is connected to ${status.deviceName}. Spoken answers and audio playback are routed through your car stereo."
+                }
+                else -> {
+                    "No Bluetooth car stereo or USB-C DAC is currently connected. VoiceGem is playing through your phone speaker."
+                }
             }
             _spokenAnswer.value = response
             speakResponse(response)
@@ -689,11 +738,12 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        // 7. Open-ended Q&A -> Gemini API (with Fast-Fail Retry + Jitter) & Hybrid Fallback (Approach A -> Approach B)
+        // 7. Open-ended Q&A -> Gemini 4 Hydrogen SSE Streaming + Sentence-by-Sentence Local TTS + Fallback Chain
         voiceRecognizer.stopListening()
         voiceSpeaker.stop()
 
         _currentQuestion.value = question
+        _spokenAnswer.value = ""
         _assistantState.value = AssistantState.PROCESSING
         _statusText.value = "VoiceGem is thinking…"
         soundFx.playProcessingCue()
@@ -704,20 +754,97 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         geminiJob?.cancel()
         geminiJob = viewModelScope.launch {
             val effectiveKey = userManager.getEffectiveApiKey()
-            val result = repository.getConversationalAnswer(
+            val ttsReady = voiceSpeaker.isReady
+            var hasStartedSpeakingStream = false
+
+            val streamSessionToken = if (ttsReady) {
+                voiceSpeaker.beginStreamSession(
+                    onFirstStart = {
+                        viewModelScope.launch {
+                            _assistantState.value = AssistantState.SPEAKING
+                            _statusText.value = "VoiceGem speaking…"
+                        }
+                    },
+                    onAllDone = {
+                        viewModelScope.launch {
+                            _assistantState.value = AssistantState.IDLE
+                            _statusText.value = "Mic off"
+                            radioManager.duck(false)
+                            audioFocusManager.abandonVoiceFocus()
+                        }
+                    },
+                    onError = {
+                        viewModelScope.launch {
+                            _assistantState.value = AssistantState.IDLE
+                            _statusText.value = "Mic off"
+                            radioManager.duck(false)
+                            audioFocusManager.abandonVoiceFocus()
+                        }
+                    }
+                )
+            } else {
+                -1L
+            }
+
+            var enqueuedSentencesCount = 0
+            val result = repository.streamConversationalAnswer(
                 userPrompt = question,
                 history = _conversationHistory.value,
-                apiKeyOverride = effectiveKey
+                apiKeyOverride = effectiveKey,
+                onPartialTextUpdate = { partialClean ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        _spokenAnswer.value = partialClean
+                    }
+                },
+                onSentenceReady = { sentence, _, _ ->
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) {
+                        if (!hasStartedSpeakingStream) {
+                            hasStartedSpeakingStream = true
+                            audioFocusManager.requestVoicePriorityFocus()
+                            radioManager.duck(true)
+                            _assistantState.value = AssistantState.SPEAKING
+                            _statusText.value = "VoiceGem speaking…"
+                        }
+                        if (ttsReady && streamSessionToken >= 0L) {
+                            voiceSpeaker.enqueueStreamSentence(streamSessionToken, sentence)
+                            enqueuedSentencesCount++
+                        }
+                    }
+                }
             )
+
             result.fold(
                 onSuccess = { answer ->
                     userManager.recordQueryUsed()
                     _spokenAnswer.value = answer
                     val gemMsg = ChatMessage(sender = MessageSender.VOICE_GEM, text = answer)
                     _conversationHistory.value = _conversationHistory.value + gemMsg
-                    speakResponse(answer)
+
+                    if (ttsReady && streamSessionToken >= 0L) {
+                        if (!hasStartedSpeakingStream) {
+                            audioFocusManager.requestVoicePriorityFocus()
+                            radioManager.duck(true)
+                            _assistantState.value = AssistantState.SPEAKING
+                            _statusText.value = "VoiceGem speaking…"
+                        }
+                        if (enqueuedSentencesCount == 0) {
+                            voiceSpeaker.enqueueStreamSentence(streamSessionToken, answer)
+                        }
+                        voiceSpeaker.finishStreamSession(streamSessionToken)
+                    } else {
+                        _assistantState.value = AssistantState.IDLE
+                        _statusText.value = "Mic off"
+                        radioManager.duck(false)
+                        audioFocusManager.abandonVoiceFocus()
+                    }
                 },
                 onFailure = { error ->
+                    if (ttsReady) {
+                        voiceSpeaker.stop()
+                    }
+                    radioManager.duck(false)
+                    audioFocusManager.abandonVoiceFocus()
+
                     val geminiErr = error as? GeminiApiException
                     val isOffline = geminiErr?.isNetworkError == true
 
@@ -757,6 +884,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                             text = offlineMessage,
                             onDone = {
                                 _assistantState.value = AssistantState.IDLE
+                                radioManager.duck(false)
                                 audioFocusManager.abandonVoiceFocus()
                             }
                         )
@@ -1411,6 +1539,36 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         _statusText.value = "Streaming ${station.name}"
     }
 
+    fun onMusicFolderPicked(treeUri: Uri) {
+        viewModelScope.launch {
+            val scanned = localMusicRepo.setMusicFolderUri(treeUri)
+            _statusText.value = if (scanned.isEmpty()) {
+                "No supported audio files found in ${localMusicFolderName.value}."
+            } else {
+                "Loaded ${scanned.size} tracks from ${localMusicFolderName.value}."
+            }
+        }
+    }
+
+    fun rescanLocalMusicFolder() {
+        viewModelScope.launch {
+            localMusicRepo.rescanSelectedFolder()
+        }
+    }
+
+    fun playLocalMusicTrack(index: Int = 0) {
+        val tracks = localMusicTracks.value
+        if (tracks.isEmpty()) return
+        audioFocusManager.requestMediaPlaybackFocus()
+        radioManager.playLocalMusicTracks(
+            tracks = tracks,
+            startIndex = index,
+            folderLabel = localMusicFolderName.value
+        )
+        val safeTrack = tracks[index.coerceIn(0, tracks.size - 1)]
+        _statusText.value = "Playing ${safeTrack.title} (${safeTrack.formatLabel})"
+    }
+
     fun resumeRadio() {
         audioFocusManager.requestMediaPlaybackFocus()
         radioManager.resume()
@@ -1647,188 +1805,3 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     }
 }
 
-/**
- * 100% On-Device Natural Voice Command Parser.
- * Handles exit phrases, voice gender switches, notification digests, and podcast/radio playback
- * strictly locally without needing Gemini.
- */
-object LocalCommandParser {
-
-    private val exitPhrases = setOf(
-        "exit", "quit", "stop", "bye", "goodbye", "end chat", "stop chat", "terminate",
-        "close", "close app", "exit chat", "terminate chat", "stop talking", "good bye",
-        "go to sleep", "sleep"
-    )
-
-    fun isExitCommand(normalized: String): Boolean {
-        return exitPhrases.contains(normalized) ||
-            normalized.startsWith("exit ") ||
-            normalized.startsWith("quit ") ||
-            normalized.startsWith("stop talking")
-    }
-
-    fun detectVoiceGenderCommand(normalized: String): VoiceGenderPreference? {
-        val hasSwitchVerb = normalized.contains("switch") ||
-            normalized.contains("change") ||
-            normalized.contains("use") ||
-            normalized.contains("set") ||
-            normalized.contains("select")
-
-        val isMaleTarget = normalized.contains("male voice") ||
-            normalized.contains("man voice") ||
-            normalized.contains("mans voice") ||
-            normalized.contains("guy voice") ||
-            normalized.contains("american male")
-
-        val isFemaleTarget = normalized.contains("female voice") ||
-            normalized.contains("woman voice") ||
-            normalized.contains("womans voice") ||
-            normalized.contains("lady voice") ||
-            normalized.contains("american female")
-
-        if (isFemaleTarget && (hasSwitchVerb || normalized == "female voice")) {
-            return VoiceGenderPreference.FEMALE
-        }
-        if (isMaleTarget && (hasSwitchVerb || normalized == "male voice")) {
-            return VoiceGenderPreference.MALE
-        }
-        return null
-    }
-
-    fun isMessageSummaryCommand(normalized: String): Boolean {
-        val targetWords = listOf(
-            "message", "messages", "notification", "notifications",
-            "updates", "unread", "texts", "text messages", "emails", "inbox"
-        )
-        val actionWords = listOf(
-            "read", "summarize", "summary", "check", "any", "what",
-            "get", "my", "hear", "listen", "tell", "digest"
-        )
-        val exactShortcuts = setOf("messages", "unread", "notifications", "inbox", "read texts", "summarize messages")
-        if (exactShortcuts.contains(normalized)) return true
-
-        val hasTarget = targetWords.any { normalized.contains(it) }
-        val hasAction = actionWords.any { normalized.contains(it) }
-        return hasTarget && hasAction
-    }
-
-    fun isStopAudioCommand(normalized: String): Boolean {
-        return normalized.contains("stop radio") ||
-            normalized.contains("pause radio") ||
-            normalized.contains("turn off radio") ||
-            normalized.contains("stop podcast") ||
-            normalized.contains("pause podcast") ||
-            normalized.contains("turn off podcast") ||
-            normalized.contains("stop music") ||
-            normalized.contains("stop audio")
-    }
-
-    private val genericAudioWords = setOf(
-        "podcast", "podcasts", "stream", "radio", "news", "music",
-        "audio", "custom", "daily", "world", "global", "slot", "wire"
-    )
-
-    fun matchPlayStationCommand(
-        normalized: String,
-        podcastSlots: List<RadioStation>,
-        presets: List<RadioStation>
-    ): RadioStation? {
-        val playPrefixes = listOf("play ", "listen to ", "stream ", "put on ", "turn on ")
-        val isPlayIntent = playPrefixes.any { normalized.startsWith(it) }
-        if (!isPlayIntent) return null
-
-        // 1. Explicit preset stations and numbered slots always take priority
-        val explicitMatch = when {
-            normalized.contains("npr") -> presets.firstOrNull { it.id == "npr_live" }
-            normalized.contains("bbc") -> presets.firstOrNull { it.id == "bbc_world" }
-            normalized.contains("jazz") -> presets.firstOrNull { it.id == "smooth_jazz" }
-            normalized.contains("ambient") || normalized.contains("groove") -> presets.firstOrNull { it.id == "groove_salad" }
-            normalized.contains("slot 1") || normalized.contains("podcast 1") || normalized.contains("first podcast") -> podcastSlots.getOrNull(0)
-            normalized.contains("slot 2") || normalized.contains("podcast 2") || normalized.contains("second podcast") -> podcastSlots.getOrNull(1)
-            normalized.contains("slot 3") || normalized.contains("podcast 3") || normalized.contains("third podcast") -> podcastSlots.getOrNull(2)
-            normalized.contains("slot 4") || normalized.contains("podcast 4") || normalized.contains("fourth podcast") -> podcastSlots.getOrNull(3)
-            normalized.contains("slot 5") || normalized.contains("podcast 5") || normalized.contains("fifth podcast") -> podcastSlots.getOrNull(4)
-            normalized.contains("slot 6") || normalized.contains("podcast 6") || normalized.contains("sixth podcast") -> podcastSlots.getOrNull(5)
-            normalized.contains("slot 7") || normalized.contains("podcast 7") || normalized.contains("seventh podcast") -> podcastSlots.getOrNull(6)
-            normalized.contains("slot 8") || normalized.contains("podcast 8") || normalized.contains("eighth podcast") -> podcastSlots.getOrNull(7)
-            else -> null
-        }
-        if (explicitMatch != null) return explicitMatch
-
-        // 2. Match distinctive words from user's customized podcast slot titles (excluding generic words)
-        val customMatch = podcastSlots.firstOrNull { slot ->
-            val words = slot.name.lowercase(Locale.US)
-                .replace(Regex("""[^a-z0-9\s]"""), "")
-                .split(" ")
-                .filter { it.length >= 4 && !genericAudioWords.contains(it) }
-            words.any { word -> normalized.contains(word) }
-        }
-        if (customMatch != null) return customMatch
-
-        // 3. General fallback for "play podcast" / "play radio"
-        val isAudioKeyword = normalized.contains("radio") ||
-            normalized.contains("news") ||
-            normalized.contains("music") ||
-            normalized.contains("podcast") ||
-            normalized.contains("slot")
-        if (!isAudioKeyword) return null
-
-        return if (normalized.contains("podcast")) {
-            podcastSlots.getOrNull(0)
-        } else {
-            presets.firstOrNull { it.id == "npr_live" }
-        }
-    }
-
-    fun detectSeekDeltaMs(normalized: String): Long? {
-        val forwardHints = listOf("skip forward", "fast forward", "jump forward", "forward 30", "ahead 30", "forward 15", "skip ahead")
-        if (forwardHints.any { normalized.contains(it) }) {
-            return if (normalized.contains("15")) 15_000L else 30_000L
-        }
-        val backHints = listOf("rewind", "skip back", "jump back", "go back 15", "back 15", "back 30")
-        if (backHints.any { normalized.contains(it) }) {
-            return if (normalized.contains("30")) -30_000L else -15_000L
-        }
-        return null
-    }
-
-    fun detectEpisodeNavCommand(normalized: String): Int? {
-        return when {
-            normalized == "next episode" || normalized == "play next episode" || normalized == "older episode" -> 1
-            normalized == "previous episode" || normalized == "play previous episode" || normalized == "latest episode" -> -1
-            else -> null
-        }
-    }
-
-    /**
-     * Returns:
-     * - positive minutes (1..180) for timed sleep
-     * - -1 for "end of episode"
-     * - 0 for "cancel sleep timer"
-     * - null if unrelated query
-     */
-    fun detectSleepTimerCommand(normalized: String): Int? {
-        if (!normalized.contains("sleep") && !normalized.contains("stop audio in")) return null
-        if (normalized.contains("cancel sleep") || normalized.contains("turn off sleep") || normalized.contains("stop sleep timer")) {
-            return 0
-        }
-        if (normalized.contains("end of episode") || normalized.contains("after this episode")) {
-            return -1
-        }
-        val match = Regex("""\b(\d{1,3})\s*(?:minute|minutes|min|mins)\b""").find(normalized)
-        val mins = match?.groupValues?.getOrNull(1)?.toIntOrNull()
-        return if (mins != null && mins in 1..180) mins else null
-    }
-
-    fun extractExplicitGoogleSearch(rawQuery: String): String? {
-        val lower = rawQuery.trim().lowercase(Locale.US)
-        val prefixes = listOf("google search for ", "google search ", "search google for ", "search google ")
-        for (prefix in prefixes) {
-            if (lower.startsWith(prefix)) {
-                val remainder = rawQuery.trim().substring(prefix.length).trim()
-                if (remainder.isNotBlank()) return remainder
-            }
-        }
-        return null
-    }
-}

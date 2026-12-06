@@ -18,7 +18,13 @@ data class GeminiContent(
 
 @JsonClass(generateAdapter = true)
 data class GeminiPart(
-    @property:Json(name = "text") val text: String? = null
+    @property:Json(name = "text") val text: String? = null,
+    @property:Json(name = "thought") val thought: Boolean? = null
+)
+
+@JsonClass(generateAdapter = true)
+data class GeminiThinkingConfig(
+    @property:Json(name = "thinkingLevel") val thinkingLevel: String = "low"
 )
 
 @JsonClass(generateAdapter = true)
@@ -26,7 +32,8 @@ data class GeminiGenerationConfig(
     @property:Json(name = "temperature") val temperature: Float? = 0.7f,
     @property:Json(name = "topP") val topP: Float? = 0.95f,
     @property:Json(name = "topK") val topK: Int? = 40,
-    @property:Json(name = "maxOutputTokens") val maxOutputTokens: Int? = 1000
+    @property:Json(name = "maxOutputTokens") val maxOutputTokens: Int? = 1000,
+    @property:Json(name = "thinkingConfig") val thinkingConfig: GeminiThinkingConfig? = null
 )
 
 @JsonClass(generateAdapter = true)

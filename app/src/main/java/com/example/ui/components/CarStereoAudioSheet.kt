@@ -20,12 +20,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.BluetoothConnected
 import androidx.compose.material.icons.filled.DirectionsCar
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.Usb
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -56,8 +57,6 @@ import com.example.ui.theme.GemCyan
 import com.example.ui.theme.GemDarkCard
 import com.example.ui.theme.GemDarkSurface
 import com.example.ui.theme.GemEmerald
-import com.example.ui.theme.GemRose
-import com.example.ui.theme.GemViolet
 import com.example.ui.theme.TextSecondaryLight
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -104,8 +103,13 @@ fun CarStereoAudioSheet(
                             .background(if (status.isConnected) GemEmerald.copy(alpha = 0.2f) else GemCyan.copy(alpha = 0.15f)),
                         contentAlignment = Alignment.Center
                     ) {
+                        val headerIcon = when {
+                            status.category == AudioDeviceCategory.USB_C_DAC -> Icons.Default.Usb
+                            status.isConnected -> Icons.Default.DirectionsCar
+                            else -> Icons.Default.Bluetooth
+                        }
                         Icon(
-                            imageVector = if (status.isConnected) Icons.Default.DirectionsCar else Icons.Default.Bluetooth,
+                            imageVector = headerIcon,
                             contentDescription = null,
                             tint = if (status.isConnected) GemEmerald else GemCyan,
                             modifier = Modifier.size(22.dp)
@@ -113,13 +117,13 @@ fun CarStereoAudioSheet(
                     }
                     Column {
                         Text(
-                            text = "Car Stereo & Bluetooth",
+                            text = "Car Stereo & USB-C Audio",
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Text(
-                            text = "In-Vehicle Audio & Hands-Free Playback",
+                            text = "Bluetooth Car Audio & USB-C PCM Aux Output",
                             fontSize = 11.sp,
                             color = TextSecondaryLight
                         )
@@ -164,6 +168,7 @@ fun CarStereoAudioSheet(
                     val deviceIcon = when (status.category) {
                         AudioDeviceCategory.CAR_STEREO -> Icons.Default.DirectionsCar
                         AudioDeviceCategory.BLUETOOTH_HEADSET -> Icons.Default.Headphones
+                        AudioDeviceCategory.USB_C_DAC -> Icons.Default.Usb
                         AudioDeviceCategory.WIRED_AUX -> Icons.Default.Headphones
                         AudioDeviceCategory.PHONE_SPEAKER -> Icons.Default.PhoneAndroid
                     }
@@ -190,9 +195,23 @@ fun CarStereoAudioSheet(
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
+                        if (status.isUsbDacConnected && !status.usbPcmDetail.isNullOrBlank()) {
+                            Spacer(modifier = Modifier.height(2.dp))
+                            val bitPerfectSuffix = if (status.isBitPerfectCapable) " • Bit-Perfect Ready" else ""
+                            Text(
+                                text = "USB-C DAC: ${status.usbPcmDetail}$bitPerfectSuffix",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = GemEmerald
+                            )
+                        }
                         Spacer(modifier = Modifier.height(3.dp))
                         Text(
-                            text = if (status.isConnected) "Voice questions, spoken answers, and public radio will play through this audio device." else "No Bluetooth car stereo connected. Connect in Android Bluetooth settings.",
+                            text = if (status.isConnected) {
+                                "Voice answers, podcasts, radio, and local Music playback route through this audio output."
+                            } else {
+                                "No Bluetooth stereo or USB-C DAC connected. Plug in a USB-C Aux DAC or connect Bluetooth in Android Settings."
+                            },
                             fontSize = 12.sp,
                             color = TextSecondaryLight,
                             lineHeight = 16.sp
@@ -215,29 +234,50 @@ fun CarStereoAudioSheet(
             // Option 1: A2DP Media Stereo
             RoutingModeOption(
                 title = "Bluetooth Stereo (A2DP Media)",
-                subtitle = "High-fidelity stereo audio. Recommended for modern car stereos and Android Auto.",
+                subtitle = "High-fidelity wireless stereo audio for car Bluetooth head units.",
                 isSelected = status.routingMode == CarAudioRoutingMode.A2DP_MEDIA,
-                onClick = { onSetRoutingMode(CarAudioRoutingMode.A2DP_MEDIA) }
+                onClick = { onSetRoutingMode(CarAudioRoutingMode.A2DP_MEDIA) },
+                modifier = Modifier.testTag("routing_mode_a2dp")
             )
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Option 2: Bluetooth SCO Hands-Free
+            // Option 2: USB-C PCM Audio (Aux Stereo)
+            val usbModeSubtitle = if (status.isUsbDacConnected) {
+                val dacName = status.usbDeviceName ?: "USB-C DAC"
+                val detail = status.usbPcmDetail ?: "Standard PCM"
+                "Connected: $dacName ($detail). Direct uncompressed PCM output for Aux stereo & lossless FLAC/WAV."
+            } else {
+                "Direct PCM audio over USB-C adapter or DAC to an Aux-connected car or home stereo (falls back safely if unplugged)."
+            }
+            RoutingModeOption(
+                title = "USB-C PCM Audio (Aux Stereo)",
+                subtitle = usbModeSubtitle,
+                isSelected = status.routingMode == CarAudioRoutingMode.USB_C_PCM,
+                onClick = { onSetRoutingMode(CarAudioRoutingMode.USB_C_PCM) },
+                modifier = Modifier.testTag("routing_mode_usb_pcm")
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Option 3: Bluetooth SCO Hands-Free
             RoutingModeOption(
                 title = "Hands-Free Protocol (Bluetooth SCO)",
-                subtitle = "Telephone-grade audio channel. For older vehicles without Bluetooth media streaming support.",
+                subtitle = "Telephone-grade audio channel for older vehicles without Bluetooth media streaming support.",
                 isSelected = status.routingMode == CarAudioRoutingMode.BLUETOOTH_SCO,
-                onClick = { onSetRoutingMode(CarAudioRoutingMode.BLUETOOTH_SCO) }
+                onClick = { onSetRoutingMode(CarAudioRoutingMode.BLUETOOTH_SCO) },
+                modifier = Modifier.testTag("routing_mode_sco")
             )
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Option 3: Phone Internal Speaker
+            // Option 4: Phone Internal Speaker
             RoutingModeOption(
                 title = "Phone Speaker Only",
-                subtitle = "Routes voice and radio directly to phone speaker even when Bluetooth is connected.",
+                subtitle = "Routes voice and media directly to the phone speaker even when Bluetooth or USB is connected.",
                 isSelected = status.routingMode == CarAudioRoutingMode.PHONE_INTERNAL,
-                onClick = { onSetRoutingMode(CarAudioRoutingMode.PHONE_INTERNAL) }
+                onClick = { onSetRoutingMode(CarAudioRoutingMode.PHONE_INTERNAL) },
+                modifier = Modifier.testTag("routing_mode_phone")
             )
 
             Spacer(modifier = Modifier.height(18.dp))
@@ -258,14 +298,14 @@ fun CarStereoAudioSheet(
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Auto-Pause on Car Disconnect",
+                            text = "Auto-Pause on Car / Aux Disconnect",
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = Color.White
                         )
                         Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Immediately pauses radio and standby mode when you exit the car or turn off the ignition.",
+                            text = "Immediately pauses playback when Bluetooth disconnects or the USB-C Aux adapter is unplugged.",
                             fontSize = 11.sp,
                             color = TextSecondaryLight
                         )
@@ -305,7 +345,7 @@ fun CarStereoAudioSheet(
                         modifier = Modifier.size(16.dp)
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Test Car Audio", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                    Text("Test Audio", color = Color.Black, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
 
                 OutlinedButton(
@@ -315,8 +355,7 @@ fun CarStereoAudioSheet(
                                 flags = Intent.FLAG_ACTIVITY_NEW_TASK
                             }
                             context.startActivity(intent)
-                        } catch (e: Exception) {
-                            // Fallback
+                        } catch (_: Exception) {
                         }
                     },
                     shape = RoundedCornerShape(14.dp),
@@ -345,7 +384,8 @@ private fun RoutingModeOption(
     title: String,
     subtitle: String,
     isSelected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Card(
         shape = RoundedCornerShape(14.dp),
@@ -356,7 +396,7 @@ private fun RoutingModeOption(
             1.dp,
             if (isSelected) GemCyan else GemCardBorder
         ),
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable { onClick() }
     ) {

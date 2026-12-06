@@ -14,10 +14,52 @@ data class PodcastEpisode(
     val title: String,
     val audioUrl: String,
     val pubDate: String = "",
-    val durationMs: Long = 0L
+    val durationMs: Long = 0L,
+    val isLossless: Boolean = false,
+    val formatLabel: String = ""
 )
 
+data class LocalAudioTrack(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val uriString: String,
+    val fileName: String,
+    val extension: String,
+    val formatLabel: String,
+    val isLossless: Boolean,
+    val durationMs: Long = 0L,
+    val sizeBytes: Long = 0L
+) {
+    fun toPodcastEpisode(): PodcastEpisode {
+        val subtitle = if (artist.isNotBlank() && !artist.equals("Local Music", ignoreCase = true)) {
+            "$artist • $formatLabel"
+        } else {
+            formatLabel
+        }
+        return PodcastEpisode(
+            title = title,
+            audioUrl = uriString,
+            pubDate = subtitle,
+            durationMs = durationMs,
+            isLossless = isLossless,
+            formatLabel = formatLabel
+        )
+    }
+}
+
 object DefaultRadioStations {
+    const val LOCAL_MUSIC_STATION_ID = "local_music_folder"
+
+    fun createLocalMusicStation(folderLabel: String = "Music Folder"): RadioStation = RadioStation(
+        id = LOCAL_MUSIC_STATION_ID,
+        name = "Local Music ($folderLabel)",
+        genre = "On-Device Audio",
+        streamUrl = "content://local-music",
+        iconEmoji = "🎵",
+        isCustomizable = false
+    )
+
     // Permanent Built-in Presets (NPR, BBC, and Music Streams)
     val PRESET_STATIONS = listOf(
         RadioStation(

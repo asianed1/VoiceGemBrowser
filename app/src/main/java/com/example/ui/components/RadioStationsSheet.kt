@@ -73,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.media.DefaultRadioStations
+import com.example.media.LocalAudioTrack
 import com.example.media.PodcastEpisode
 import com.example.media.PodcastSearchResult
 import com.example.media.PodcastSearchService
@@ -101,6 +102,13 @@ fun RadioStationsSheet(
     durationMs: Long = 0L,
     sleepTimerRemainingSec: Int? = null,
     sleepAtEndOfEpisode: Boolean = false,
+    localMusicFolderName: String = "Music",
+    hasLocalMusicFolder: Boolean = false,
+    localMusicTracks: List<LocalAudioTrack> = emptyList(),
+    isLocalMusicScanning: Boolean = false,
+    isUsbDacConnected: Boolean = false,
+    usbPcmDetail: String? = null,
+    initialTab: Int = 0,
     onSelectStation: (RadioStation) -> Unit,
     onSelectEpisode: (Int) -> Unit = {},
     onTogglePlayPause: () -> Unit,
@@ -113,10 +121,13 @@ fun RadioStationsSheet(
     onStopRadio: () -> Unit,
     onUpdatePodcastSlot: (slotNumber: Int, name: String, genre: String, streamUrl: String, iconEmoji: String) -> Boolean,
     onResetPodcastSlot: (slotNumber: Int) -> Unit,
+    onPickLocalMusicFolder: () -> Unit = {},
+    onRescanLocalMusicFolder: () -> Unit = {},
+    onPlayLocalMusicTrack: (Int) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var selectedTab by remember { mutableIntStateOf(0) } // 0: 8 Preferred Podcasts, 1: Presets (NPR/BBC)
+    var selectedTab by remember { mutableIntStateOf(initialTab.coerceIn(0, 2)) } // 0: Podcasts, 1: Presets, 2: Local Music
     var editingSlotStation by remember { mutableStateOf<RadioStation?>(null) }
     var showEpisodePicker by remember { mutableStateOf(false) }
 
@@ -159,14 +170,14 @@ fun RadioStationsSheet(
                     Spacer(modifier = Modifier.width(12.dp))
                     Column {
                         Text(
-                            text = "Podcasts & Live Radio",
+                            text = "Podcasts, Radio & Music",
                             fontSize = 18.sp,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
                         Text(
-                            text = "8 Preferred Podcast sources + NPR & BBC Presets",
-                            fontSize = 12.sp,
+                            text = "8 Podcasts • NPR/BBC Presets • Local Music Folder",
+                            fontSize = 11.sp,
                             color = TextSecondaryLight
                         )
                     }
@@ -463,7 +474,7 @@ fun RadioStationsSheet(
                 Spacer(modifier = Modifier.height(14.dp))
             }
 
-            // Tabs: 8 Preferred Podcasts vs Presets (NPR/BBC)
+            // Tabs: Podcasts (8), Presets, Local Music
             TabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = GemDarkCard,
@@ -482,11 +493,13 @@ fun RadioStationsSheet(
                 Tab(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
+                    modifier = Modifier.testTag("radio_tab_podcasts"),
                     text = {
                         Text(
-                            text = "8 Preferred Podcasts",
+                            text = "Podcasts (8)",
                             fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
+                            maxLines = 1,
                             color = if (selectedTab == 0) GemCyan else TextSecondaryLight
                         )
                     }
@@ -494,12 +507,28 @@ fun RadioStationsSheet(
                 Tab(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
+                    modifier = Modifier.testTag("radio_tab_presets"),
                     text = {
                         Text(
-                            text = "Presets (NPR & BBC)",
+                            text = "Presets",
                             fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal,
-                            fontSize = 13.sp,
+                            fontSize = 12.sp,
+                            maxLines = 1,
                             color = if (selectedTab == 1) GemCyan else TextSecondaryLight
+                        )
+                    }
+                )
+                Tab(
+                    selected = selectedTab == 2,
+                    onClick = { selectedTab = 2 },
+                    modifier = Modifier.testTag("radio_tab_local_music"),
+                    text = {
+                        Text(
+                            text = "Local Music",
+                            fontWeight = if (selectedTab == 2) FontWeight.Bold else FontWeight.Normal,
+                            fontSize = 12.sp,
+                            maxLines = 1,
+                            color = if (selectedTab == 2) GemCyan else TextSecondaryLight
                         )
                     }
                 )
@@ -507,71 +536,91 @@ fun RadioStationsSheet(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (selectedTab == 0) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+            when (selectedTab) {
+                0 -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Your 8 Customizable Podcast Sources:",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                        Text(
+                            text = "Tap ✏️ to search/edit",
+                            fontSize = 11.sp,
+                            color = GemCyan
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 270.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(preferredPodcasts, key = { it.id }) { station ->
+                            val isCurrent = currentStation?.id == station.id
+                            PodcastSlotItemCard(
+                                station = station,
+                                isCurrent = isCurrent,
+                                isPlaying = isCurrent && isPlaying,
+                                isLoading = isCurrent && isLoading,
+                                onClick = { onSelectStation(station) },
+                                onEdit = { editingSlotStation = station }
+                            )
+                        }
+                    }
+                }
+                1 -> {
                     Text(
-                        text = "Your 8 Customizable Podcast Sources:",
+                        text = "Permanent Preset Stations:",
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = Color.White
                     )
-                    Text(
-                        text = "Tap ✏️ to search/edit",
-                        fontSize = 11.sp,
-                        color = GemCyan
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 270.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(DefaultRadioStations.PRESET_STATIONS, key = { it.id }) { station ->
+                            val isCurrent = currentStation?.id == station.id
+                            PresetStationItemCard(
+                                station = station,
+                                isCurrent = isCurrent,
+                                isPlaying = isCurrent && isPlaying,
+                                isLoading = isCurrent && isLoading,
+                                onClick = { onSelectStation(station) }
+                            )
+                        }
+                    }
+                }
+                else -> {
+                    LocalMusicTabContent(
+                        folderDisplayName = localMusicFolderName,
+                        hasConfiguredFolder = hasLocalMusicFolder,
+                        tracks = localMusicTracks,
+                        isScanning = isLocalMusicScanning,
+                        isPlaying = isPlaying,
+                        isLoading = isLoading,
+                        currentStation = currentStation,
+                        currentEpisodeIndex = currentEpisodeIndex,
+                        isUsbDacConnected = isUsbDacConnected,
+                        usbPcmDetail = usbPcmDetail,
+                        onPickMusicFolder = onPickLocalMusicFolder,
+                        onRescanFolder = onRescanLocalMusicFolder,
+                        onPlayTrackIndex = onPlayLocalMusicTrack
                     )
-                }
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 270.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(preferredPodcasts, key = { it.id }) { station ->
-                        val isCurrent = currentStation?.id == station.id
-                        PodcastSlotItemCard(
-                            station = station,
-                            isCurrent = isCurrent,
-                            isPlaying = isCurrent && isPlaying,
-                            isLoading = isCurrent && isLoading,
-                            onClick = { onSelectStation(station) },
-                            onEdit = { editingSlotStation = station }
-                        )
-                    }
-                }
-            } else {
-                Text(
-                    text = "Permanent Preset Stations:",
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White
-                )
-
-                Spacer(modifier = Modifier.height(8.dp))
-
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 270.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(DefaultRadioStations.PRESET_STATIONS, key = { it.id }) { station ->
-                        val isCurrent = currentStation?.id == station.id
-                        PresetStationItemCard(
-                            station = station,
-                            isCurrent = isCurrent,
-                            isPlaying = isCurrent && isPlaying,
-                            isLoading = isCurrent && isLoading,
-                            onClick = { onSelectStation(station) }
-                        )
-                    }
                 }
             }
 
@@ -585,7 +634,7 @@ fun RadioStationsSheet(
                     .padding(10.dp)
             ) {
                 Text(
-                    text = "Tip: Say 'Play NPR', 'Play BBC', 'Play Podcast 1' through 'Play Podcast 8', 'Forward 30 seconds', 'Rewind 15 seconds', 'Next episode', or 'Sleep timer 30 minutes'.",
+                    text = "Tip: Say 'Play NPR', 'Play BBC', 'Play my music', 'Play Podcast 1'–'8', 'Forward 30 seconds', 'Next track', or 'Sleep timer 30 minutes'.",
                     fontSize = 11.sp,
                     color = GemCyan,
                     lineHeight = 15.sp

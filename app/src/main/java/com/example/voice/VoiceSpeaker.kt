@@ -7,6 +7,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
 import android.util.Log
+import androidx.core.content.edit
 import java.util.Locale
 
 enum class VoiceGenderPreference(val displayName: String) {
@@ -45,10 +46,23 @@ class VoiceSpeaker(
             tts?.setPitch(value)
         }
 
+    private val lock = Any()
     private var currentOnDone: (() -> Unit)? = null
     private var currentOnStart: (() -> Unit)? = null
     private var currentOnError: (() -> Unit)? = null
     private var activeUtteranceId: String? = null
+
+    // Queued streaming TTS session state
+    private var streamSessionToken: Long = 0L
+    private var isStreamSessionActive: Boolean = false
+    private var isStreamFeedCompleted: Boolean = false
+    private var streamFirstChunkStarted: Boolean = false
+    private var streamAnyChunkSucceeded: Boolean = false
+    private var streamSequenceCounter: Int = 0
+    private val pendingStreamUtteranceIds = mutableSetOf<String>()
+    private var streamOnFirstStart: (() -> Unit)? = null
+    private var streamOnAllDone: (() -> Unit)? = null
+    private var streamOnError: (() -> Unit)? = null
 
     init {
         tts = TextToSpeech(appContext) { status ->
@@ -85,7 +99,7 @@ class VoiceSpeaker(
 
     fun setVoiceGender(gender: VoiceGenderPreference): VoiceSwitchResult {
         preferredGender = gender
-        prefs.edit().putString(KEY_VOICE_GENDER, gender.name).apply()
+        prefs.edit { putString(KEY_VOICE_GENDER, gender.name) }
         val distinctFound = applyPreferredVoice(gender)
         return VoiceSwitchResult(
             selectedGender = gender,
@@ -142,7 +156,6 @@ class VoiceSpeaker(
     ): Voice? {
         if (rankedUsVoices.isEmpty()) return null
 
-        // Known Google TTS natural en-US neural/local voice tokens
         val femaleTokens = listOf(
             "#female", "female", "woman",
             "-sfg-", "-tpf-", "-iob-", "-iog-", "-tpc-"
@@ -155,7 +168,6 @@ class VoiceSpeaker(
         val targetTokens = if (gender == VoiceGenderPreference.FEMALE) femaleTokens else maleTokens
         val excludeTokens = if (gender == VoiceGenderPreference.FEMALE) maleTokens else femaleTokens
 
-        // 1. Exact token match (avoiding substring collisions like "male" matching "female")
         val directMatch = rankedUsVoices.firstOrNull { voice ->
             val lowerName = voice.name.lowercase(Locale.US)
             val featureStr = voice.features?.joinToString(" ")?.lowercase(Locale.US) ?: ""
@@ -178,7 +190,6 @@ class VoiceSpeaker(
         }
         if (directMatch != null) return directMatch
 
-        // 2. Fallback: if multiple quality en-US voices exist, pick distinct slots deterministically
         return if (gender == VoiceGenderPreference.FEMALE) {
             rankedUsVoices.first()
         } else {
@@ -189,42 +200,159 @@ class VoiceSpeaker(
     private fun setupProgressListener() {
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {
-                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
-                currentOnStart?.invoke()
+                var firstStreamStartCb: (() -> Unit)? = null
+                var singleStartCb: (() -> Unit)? = null
+
+                synchronized(lock) {
+                    if (isStreamSessionActive && utteranceId != null && pendingStreamUtteranceIds.contains(utteranceId)) {
+                        if (!streamFirstChunkStarted) {
+                            streamFirstChunkStarted = true
+                            firstStreamStartCb = streamOnFirstStart
+                        }
+                    } else if (utteranceId == null || activeUtteranceId == null || utteranceId == activeUtteranceId) {
+                        singleStartCb = currentOnStart
+                    }
+                }
+
+                firstStreamStartCb?.invoke()
+                singleStartCb?.invoke()
             }
 
             override fun onDone(utteranceId: String?) {
-                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
-                val callback = currentOnDone
-                activeUtteranceId = null
-                currentOnDone = null
-                currentOnStart = null
-                currentOnError = null
-                callback?.invoke()
+                handleUtteranceTerminal(utteranceId = utteranceId, isError = false)
             }
 
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) {
-                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
-                val callback = currentOnError
-                activeUtteranceId = null
-                currentOnDone = null
-                currentOnStart = null
-                currentOnError = null
-                callback?.invoke()
+                handleUtteranceTerminal(utteranceId = utteranceId, isError = true)
             }
 
             override fun onError(utteranceId: String?, errorCode: Int) {
-                if (utteranceId != null && activeUtteranceId != null && utteranceId != activeUtteranceId) return
                 Log.w("VoiceSpeaker", "TTS error code $errorCode for utterance $utteranceId")
-                val callback = currentOnError
+                handleUtteranceTerminal(utteranceId = utteranceId, isError = true)
+            }
+        })
+    }
+
+    private fun handleUtteranceTerminal(utteranceId: String?, isError: Boolean) {
+        var streamTerminalCb: (() -> Unit)? = null
+        var singleTerminalCb: (() -> Unit)? = null
+
+        synchronized(lock) {
+            if (isStreamSessionActive && utteranceId != null && pendingStreamUtteranceIds.remove(utteranceId)) {
+                if (!isError) {
+                    streamAnyChunkSucceeded = true
+                }
+                if (isStreamFeedCompleted && pendingStreamUtteranceIds.isEmpty()) {
+                    streamTerminalCb = if (!streamAnyChunkSucceeded && isError) {
+                        streamOnError ?: streamOnAllDone
+                    } else {
+                        streamOnAllDone
+                    }
+                    resetStreamSessionLocked()
+                }
+            } else if (!isStreamSessionActive && (utteranceId == null || activeUtteranceId == null || utteranceId == activeUtteranceId)) {
+                singleTerminalCb = if (isError) currentOnError else currentOnDone
                 activeUtteranceId = null
                 currentOnDone = null
                 currentOnStart = null
                 currentOnError = null
-                callback?.invoke()
             }
-        })
+        }
+
+        streamTerminalCb?.invoke()
+        singleTerminalCb?.invoke()
+    }
+
+    private fun resetStreamSessionLocked() {
+        isStreamSessionActive = false
+        isStreamFeedCompleted = false
+        streamFirstChunkStarted = false
+        streamAnyChunkSucceeded = false
+        pendingStreamUtteranceIds.clear()
+        streamOnFirstStart = null
+        streamOnAllDone = null
+        streamOnError = null
+    }
+
+    /**
+     * Begins a streamed multi-sentence TTS session so sentences speak immediately in order
+     * via `QUEUE_ADD` and `onAllDone` runs only after the final queued sentence completes.
+     */
+    fun beginStreamSession(
+        onFirstStart: (() -> Unit)? = null,
+        onAllDone: (() -> Unit)? = null,
+        onError: (() -> Unit)? = null
+    ): Long {
+        synchronized(lock) {
+            activeUtteranceId = null
+            currentOnDone = null
+            currentOnStart = null
+            currentOnError = null
+
+            streamSessionToken++
+            isStreamSessionActive = true
+            isStreamFeedCompleted = false
+            streamFirstChunkStarted = false
+            streamAnyChunkSucceeded = false
+            streamSequenceCounter = 0
+            pendingStreamUtteranceIds.clear()
+            streamOnFirstStart = onFirstStart
+            streamOnAllDone = onAllDone
+            streamOnError = onError
+            return streamSessionToken
+        }
+    }
+
+    /**
+     * Enqueues a completed sentence into the active stream session.
+     * Sentence 0 uses `QUEUE_FLUSH` for instant playback; subsequent sentences use `QUEUE_ADD`.
+     */
+    fun enqueueStreamSentence(sessionToken: Long, sentence: String) {
+        val clean = sentence.trim()
+        if (clean.isEmpty()) return
+
+        val engine = tts ?: return
+        val utteranceId: String
+        val queueMode: Int
+
+        synchronized(lock) {
+            if (!isStreamSessionActive || sessionToken != streamSessionToken) return
+            if (!isReady) return
+
+            val seq = streamSequenceCounter++
+            utteranceId = "stream_${sessionToken}_$seq"
+            queueMode = if (seq == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+            pendingStreamUtteranceIds.add(utteranceId)
+        }
+
+        val params = Bundle().apply {
+            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
+        }
+
+        val status = engine.speak(clean, queueMode, params, utteranceId)
+        if (status != TextToSpeech.SUCCESS) {
+            Log.w("VoiceSpeaker", "TTS stream enqueue returned error $status for $utteranceId")
+            handleUtteranceTerminal(utteranceId = utteranceId, isError = true)
+        }
+    }
+
+    /**
+     * Marks the SSE text stream as finished. Invokes `onAllDone` immediately if all enqueued
+     * sentences have already finished speaking.
+     */
+    fun finishStreamSession(sessionToken: Long) {
+        var immediateDoneCb: (() -> Unit)? = null
+        synchronized(lock) {
+            if (!isStreamSessionActive || sessionToken != streamSessionToken) return
+            isStreamFeedCompleted = true
+            if (pendingStreamUtteranceIds.isEmpty()) {
+                immediateDoneCb = streamOnAllDone
+                resetStreamSessionLocked()
+            }
+        }
+        immediateDoneCb?.invoke()
     }
 
     fun speak(
@@ -239,10 +367,14 @@ class VoiceSpeaker(
             return
         }
 
-        activeUtteranceId = utteranceId
-        currentOnStart = onStart
-        currentOnDone = onDone
-        currentOnError = onError
+        synchronized(lock) {
+            streamSessionToken++
+            resetStreamSessionLocked()
+            activeUtteranceId = utteranceId
+            currentOnStart = onStart
+            currentOnDone = onDone
+            currentOnError = onError
+        }
 
         val params = Bundle().apply {
             putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
@@ -252,21 +384,28 @@ class VoiceSpeaker(
         val status = tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, utteranceId) ?: TextToSpeech.ERROR
         if (status != TextToSpeech.SUCCESS) {
             Log.w("VoiceSpeaker", "TTS speak returned error status $status for $utteranceId")
-            val errCb = currentOnError
-            activeUtteranceId = null
-            currentOnDone = null
-            currentOnStart = null
-            currentOnError = null
+            var errCb: (() -> Unit)? = null
+            synchronized(lock) {
+                errCb = currentOnError
+                activeUtteranceId = null
+                currentOnDone = null
+                currentOnStart = null
+                currentOnError = null
+            }
             errCb?.invoke()
         }
     }
 
     fun stop() {
         try {
-            activeUtteranceId = null
-            currentOnDone = null
-            currentOnStart = null
-            currentOnError = null
+            synchronized(lock) {
+                streamSessionToken++
+                resetStreamSessionLocked()
+                activeUtteranceId = null
+                currentOnDone = null
+                currentOnStart = null
+                currentOnError = null
+            }
             tts?.stop()
         } catch (e: Exception) {
             Log.w("VoiceSpeaker", "Error stopping TTS", e)
@@ -279,6 +418,10 @@ class VoiceSpeaker(
 
     fun shutdown() {
         try {
+            synchronized(lock) {
+                streamSessionToken++
+                resetStreamSessionLocked()
+            }
             tts?.stop()
             tts?.shutdown()
             tts = null
