@@ -29,6 +29,7 @@
 -keep class com.example.messaging.*JsonAdapter {
     public <init>(com.squareup.moshi.Moshi);
 }
+-keep class com.example.messaging.MessagingChannel { *; }
 
 # Retrofit HTTP service interfaces & annotated methods (allow obfuscation of names)
 -dontwarn retrofit2.**

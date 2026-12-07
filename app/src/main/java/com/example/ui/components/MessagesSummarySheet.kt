@@ -86,6 +86,10 @@ fun MessagesSummarySheet(
     spamFilterEnabled: Boolean = true,
     mutedSenders: Set<String> = emptySet(),
     quickContactsCount: Int = 0,
+    notificationAccessGranted: Boolean = false,
+    isListenerConnected: Boolean = false,
+    listenerStatusNote: String? = null,
+    onReconnectListener: () -> Unit = {},
     onSummarizeAndSpeak: () -> Unit,
     onClearMessages: () -> Unit,
     onMuteSender: (String) -> Unit = {},
@@ -536,42 +540,97 @@ fun MessagesSummarySheet(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Notification Access Settings link
-            Row(
+            // Notification Access Settings link & live listener binding status
+            val statusColor = when {
+                !notificationAccessGranted -> GemRose
+                isListenerConnected -> GemEmerald
+                else -> GemCyan
+            }
+            val statusHeadline = when {
+                !notificationAccessGranted -> "Permission OFF — tap Open Settings"
+                isListenerConnected -> "Connected • Listening for messages"
+                else -> "Waiting for Android bind — tap Reconnect"
+            }
+
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
                     .background(GemDarkCard)
-                    .border(1.dp, GemCardBorder, RoundedCornerShape(12.dp))
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .border(1.dp, statusColor.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
+                    .padding(12.dp)
+                    .testTag("notification_access_status_card"),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = Icons.Default.Settings,
-                        contentDescription = null,
-                        tint = TextSecondaryLight,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = "Android Notification Access",
-                        fontSize = 12.sp,
-                        color = Color.White
-                    )
-                }
-
-                TextButton(
-                    onClick = {
-                        try {
-                            val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-                            context.startActivity(intent)
-                        } catch (_: Exception) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Settings,
+                            contentDescription = null,
+                            tint = statusColor,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column {
+                            Text(
+                                text = "Android Notification Access",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                            Text(
+                                text = statusHeadline,
+                                fontSize = 10.sp,
+                                color = statusColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
-                ) {
-                    Text("Open Settings", color = GemCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (notificationAccessGranted && !isListenerConnected) {
+                            TextButton(
+                                onClick = onReconnectListener,
+                                modifier = Modifier
+                                    .heightIn(min = 48.dp)
+                                    .testTag("reconnect_listener_button")
+                            ) {
+                                Text("Reconnect", color = GemEmerald, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        TextButton(
+                            onClick = {
+                                try {
+                                    val intent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
+                                    context.startActivity(intent)
+                                } catch (_: Exception) {
+                                }
+                            },
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .testTag("open_notification_access_button")
+                        ) {
+                            Text("Open Settings", color = GemCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+
+                if (!listenerStatusNote.isNullOrBlank() && listenerStatusNote != statusHeadline) {
+                    Text(
+                        text = listenerStatusNote,
+                        fontSize = 10.sp,
+                        color = TextSecondaryLight,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }

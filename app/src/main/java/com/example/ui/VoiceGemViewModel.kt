@@ -45,6 +45,7 @@ import com.example.notification.LocalMessageSynthesizer
 import com.example.notification.NotificationQueueManager
 import com.example.notification.NotificationReplyStore
 import com.example.notification.SpamFilterPreferences
+import com.example.notification.VoiceGemNotificationListenerService
 import com.example.voice.SoundFxManager
 import com.example.voice.SpeechAssistPreferences
 import com.example.voice.SpeechTranscriptProcessor
@@ -114,6 +115,12 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
     val filteredMessages: StateFlow<List<CapturedMessage>> = NotificationQueueManager.filteredMessages
     val spamFilterEnabled: StateFlow<Boolean> = spamFilterPrefs.spamFilterEnabled
     val mutedSenders: StateFlow<Set<String>> = spamFilterPrefs.mutedSenders
+    val isNotificationListenerConnected: StateFlow<Boolean> = NotificationQueueManager.listenerConnected
+    val notificationListenerNote: StateFlow<String?> = NotificationQueueManager.listenerStatusNote
+    private val _notificationAccessGranted = MutableStateFlow(
+        VoiceGemNotificationListenerService.isNotificationAccessEnabled(application)
+    )
+    val notificationAccessGranted: StateFlow<Boolean> = _notificationAccessGranted.asStateFlow()
 
     // Zero-Gemini Voice Reply & New Message Composer state
     private val quickContactsRepo = QuickContactsRepository(application)
@@ -149,6 +156,29 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
 
     fun clearFilteredMessages() {
         NotificationQueueManager.clearFilteredQueue()
+    }
+
+    fun refreshNotificationListenerStatus(context: Context = getApplication()) {
+        val granted = VoiceGemNotificationListenerService.isNotificationAccessEnabled(context)
+        _notificationAccessGranted.value = granted
+        if (granted) {
+            if (!NotificationQueueManager.listenerConnected.value) {
+                VoiceGemNotificationListenerService.requestRebindIfEnabled(context)
+            }
+        } else {
+            NotificationQueueManager.setListenerConnected(false, "Notification Access off in Android Settings")
+        }
+    }
+
+    fun reconnectNotificationListener(context: Context = getApplication()) {
+        val granted = VoiceGemNotificationListenerService.isNotificationAccessEnabled(context)
+        _notificationAccessGranted.value = granted
+        if (granted) {
+            NotificationQueueManager.recordDiagnosticNote("Reconnecting to Android notifications…")
+            VoiceGemNotificationListenerService.requestRebindIfEnabled(context)
+        } else {
+            NotificationQueueManager.setListenerConnected(false, "Enable VoiceGem in Android Notification Access first")
+        }
     }
 
     private val audioFocusManager = VoiceAudioFocusManager(
@@ -194,6 +224,7 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 localMusicRepo.rescanSelectedFolder()
             }
         }
+        refreshNotificationListenerStatus(application)
     }
 
     val userProfile: StateFlow<UserProfile> = userManager.userProfile

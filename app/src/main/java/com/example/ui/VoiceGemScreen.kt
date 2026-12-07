@@ -73,12 +73,16 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -158,6 +162,9 @@ fun VoiceGemScreen(
     val filteredMessages by viewModel.filteredMessages.collectAsState()
     val spamFilterEnabled by viewModel.spamFilterEnabled.collectAsState()
     val mutedSenders by viewModel.mutedSenders.collectAsState()
+    val notificationAccessGranted by viewModel.notificationAccessGranted.collectAsState()
+    val isNotificationListenerConnected by viewModel.isNotificationListenerConnected.collectAsState()
+    val notificationListenerNote by viewModel.notificationListenerNote.collectAsState()
     val carAudioStatus by viewModel.carAudioStatus.collectAsState()
     val voiceGender by viewModel.voiceGender.collectAsState()
     val pendingGoogleSearchQuery by viewModel.pendingGoogleSearchQuery.collectAsState()
@@ -207,6 +214,19 @@ fun VoiceGemScreen(
             if (!granted) {
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             }
+        }
+    }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshNotificationListenerStatus(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
         }
     }
 
@@ -955,6 +975,10 @@ fun VoiceGemScreen(
             spamFilterEnabled = spamFilterEnabled,
             mutedSenders = mutedSenders,
             quickContactsCount = quickContacts.size,
+            notificationAccessGranted = notificationAccessGranted,
+            isListenerConnected = isNotificationListenerConnected,
+            listenerStatusNote = notificationListenerNote,
+            onReconnectListener = { viewModel.reconnectNotificationListener(context) },
             onSummarizeAndSpeak = {
                 showMessagesSheet = false
                 viewModel.summarizeIncomingMessages()

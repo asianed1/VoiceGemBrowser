@@ -74,6 +74,30 @@ object MessagingIntentLauncher {
         )
     }
 
+    internal fun buildMailtoUri(
+        email: String,
+        subject: String,
+        body: String
+    ): Uri {
+        val cleanEmail = email.trim()
+        val uriBuilder = StringBuilder("mailto:")
+        if (cleanEmail.isNotEmpty()) {
+            uriBuilder.append(Uri.encode(cleanEmail, "@._+-"))
+        }
+        val queryParams = buildList {
+            if (subject.isNotBlank()) {
+                add("subject=${Uri.encode(subject.trim())}")
+            }
+            if (body.isNotBlank()) {
+                add("body=${Uri.encode(body)}")
+            }
+        }
+        if (queryParams.isNotEmpty()) {
+            uriBuilder.append('?').append(queryParams.joinToString("&"))
+        }
+        return Uri.parse(uriBuilder.toString())
+    }
+
     private fun launchGmailOrEmail(
         context: Context,
         email: String,
@@ -81,11 +105,7 @@ object MessagingIntentLauncher {
         body: String
     ): LaunchResult {
         val cleanEmail = email.trim()
-        val uriBuilder = StringBuilder("mailto:")
-        if (cleanEmail.isNotEmpty()) {
-            uriBuilder.append(Uri.encode(cleanEmail))
-        }
-        val uri = Uri.parse(uriBuilder.toString())
+        val uri = buildMailtoUri(cleanEmail, subject, body)
         val gmailPkg = findInstalledPackage(context, MessagingChannel.GMAIL)
         val intent = Intent(Intent.ACTION_SENDTO, uri).apply {
             if (cleanEmail.isNotEmpty()) {
@@ -94,7 +114,9 @@ object MessagingIntentLauncher {
             if (subject.isNotBlank()) {
                 putExtra(Intent.EXTRA_SUBJECT, subject)
             }
-            putExtra(Intent.EXTRA_TEXT, body)
+            if (body.isNotBlank()) {
+                putExtra(Intent.EXTRA_TEXT, body)
+            }
             if (gmailPkg != null) {
                 setPackage(gmailPkg)
             }

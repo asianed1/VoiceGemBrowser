@@ -5,11 +5,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.Collections
 import java.util.Locale
+import kotlin.math.abs
 
 object NotificationQueueManager {
 
     private val messageQueue = Collections.synchronizedList(mutableListOf<CapturedMessage>())
     private val filteredQueue = Collections.synchronizedList(mutableListOf<CapturedMessage>())
+    private val dismissedSnapshots = Collections.synchronizedSet(LinkedHashSet<String>())
 
     private val _messages = MutableStateFlow<List<CapturedMessage>>(emptyList())
     val messages: StateFlow<List<CapturedMessage>> = _messages.asStateFlow()
@@ -23,15 +25,71 @@ object NotificationQueueManager {
     private val _filteredCount = MutableStateFlow(0)
     val filteredCount: StateFlow<Int> = _filteredCount.asStateFlow()
 
+    private val _listenerConnected = MutableStateFlow(false)
+    val listenerConnected: StateFlow<Boolean> = _listenerConnected.asStateFlow()
+
+    private val _listenerStatusNote = MutableStateFlow<String?>(null)
+    val listenerStatusNote: StateFlow<String?> = _listenerStatusNote.asStateFlow()
+
+    fun setListenerConnected(connected: Boolean, note: String? = null) {
+        _listenerConnected.value = connected
+        if (note != null) {
+            _listenerStatusNote.value = note
+        }
+    }
+
+    fun recordDiagnosticNote(note: String?) {
+        _listenerStatusNote.value = note
+    }
+
+    fun onNotificationRemovedFromSystem(notificationKey: String?) {
+        if (notificationKey.isNullOrBlank()) return
+        synchronized(dismissedSnapshots) {
+            val prefix = "$notificationKey|"
+            val iter = dismissedSnapshots.iterator()
+            while (iter.hasNext()) {
+                if (iter.next().startsWith(prefix)) {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    private fun snapshotSignature(message: CapturedMessage): String? {
+        val key = message.notificationKey?.takeIf { it.isNotBlank() } ?: return null
+        return "$key|${message.timestamp}|${message.text}"
+    }
+
+    private fun rememberDismissedSnapshot(message: CapturedMessage) {
+        val sig = snapshotSignature(message) ?: return
+        synchronized(dismissedSnapshots) {
+            dismissedSnapshots.add(sig)
+            while (dismissedSnapshots.size > 100) {
+                val oldest = dismissedSnapshots.firstOrNull() ?: break
+                dismissedSnapshots.remove(oldest)
+            }
+        }
+    }
+
     fun addMessage(message: CapturedMessage) {
         // Hard guard: OTP/2FA codes are never stored or spoken aloud
         if (LocalSpamFilter.isSensitiveOtpOr2fa(message.sender, message.text)) {
             return
         }
 
+        val sig = snapshotSignature(message)
+        if (sig != null && synchronized(dismissedSnapshots) { sig in dismissedSnapshots }) {
+            return
+        }
+
         synchronized(messageQueue) {
             val isDuplicate = messageQueue.any {
-                it.sender == message.sender && it.text == message.text && (message.timestamp - it.timestamp < 3000)
+                (!message.notificationKey.isNullOrBlank() &&
+                    it.notificationKey == message.notificationKey &&
+                    it.text == message.text) ||
+                    (it.sender == message.sender &&
+                        it.text == message.text &&
+                        abs(message.timestamp - it.timestamp) < 3000)
             }
             if (isDuplicate) return
 
@@ -59,10 +117,20 @@ object NotificationQueueManager {
             return
         }
 
+        val sig = snapshotSignature(message)
+        if (sig != null && synchronized(dismissedSnapshots) { sig in dismissedSnapshots }) {
+            return
+        }
+
         val tagged = message.copy(filterReason = reason)
         synchronized(filteredQueue) {
             val isDuplicate = filteredQueue.any {
-                it.sender == tagged.sender && it.text == tagged.text && (tagged.timestamp - it.timestamp < 3000)
+                (!tagged.notificationKey.isNullOrBlank() &&
+                    it.notificationKey == tagged.notificationKey &&
+                    it.text == tagged.text) ||
+                    (it.sender == tagged.sender &&
+                        it.text == tagged.text &&
+                        abs(tagged.timestamp - it.timestamp) < 3000)
             }
             if (isDuplicate) return
 
@@ -120,8 +188,10 @@ object NotificationQueueManager {
 
     fun removeMessageById(messageId: String) {
         synchronized(messageQueue) {
-            val removed = messageQueue.removeAll { it.id == messageId }
-            if (removed) {
+            val removedItems = messageQueue.filter { it.id == messageId }
+            if (removedItems.isNotEmpty()) {
+                removedItems.forEach { rememberDismissedSnapshot(it) }
+                messageQueue.removeAll { it.id == messageId }
                 val currentList = messageQueue.toList()
                 _messages.value = currentList
                 _unreadCount.value = currentList.size
@@ -137,6 +207,7 @@ object NotificationQueueManager {
 
     fun clearQueue() {
         synchronized(messageQueue) {
+            messageQueue.forEach { rememberDismissedSnapshot(it) }
             messageQueue.clear()
         }
         _messages.value = emptyList()
@@ -145,9 +216,20 @@ object NotificationQueueManager {
 
     fun clearFilteredQueue() {
         synchronized(filteredQueue) {
+            filteredQueue.forEach { rememberDismissedSnapshot(it) }
             filteredQueue.clear()
         }
         _filteredMessages.value = emptyList()
         _filteredCount.value = 0
+    }
+
+    internal fun clearAllForTesting() {
+        synchronized(dismissedSnapshots) {
+            dismissedSnapshots.clear()
+        }
+        clearQueue()
+        clearFilteredQueue()
+        _listenerConnected.value = false
+        _listenerStatusNote.value = null
     }
 }
