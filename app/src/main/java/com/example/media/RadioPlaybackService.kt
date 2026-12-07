@@ -38,12 +38,6 @@ object RadioServiceBridge {
     var onStopPlayback: (() -> Unit)? = null
 
     @Volatile
-    var onSkipBackward: (() -> Unit)? = null
-
-    @Volatile
-    var onSkipForward: (() -> Unit)? = null
-
-    @Volatile
     var onNextEpisode: (() -> Unit)? = null
 
     @Volatile
@@ -93,11 +87,11 @@ class RadioPlaybackService : Service() {
                 }
 
                 override fun onRewind() {
-                    RadioServiceBridge.onSkipBackward?.invoke()
+                    RadioServiceBridge.onPreviousEpisode?.invoke()
                 }
 
                 override fun onFastForward() {
-                    RadioServiceBridge.onSkipForward?.invoke()
+                    RadioServiceBridge.onNextEpisode?.invoke()
                 }
 
                 override fun onSkipToNext() {
@@ -122,12 +116,12 @@ class RadioPlaybackService : Service() {
                 RadioServiceBridge.onTogglePlayPause?.invoke()
                 return START_NOT_STICKY
             }
-            ACTION_REWIND_15 -> {
-                RadioServiceBridge.onSkipBackward?.invoke()
+            ACTION_PREVIOUS_TRACK -> {
+                RadioServiceBridge.onPreviousEpisode?.invoke()
                 return START_NOT_STICKY
             }
-            ACTION_FORWARD_30 -> {
-                RadioServiceBridge.onSkipForward?.invoke()
+            ACTION_NEXT_TRACK -> {
+                RadioServiceBridge.onNextEpisode?.invoke()
                 return START_NOT_STICKY
             }
             ACTION_STOP_SERVICE -> {
@@ -206,8 +200,6 @@ class RadioPlaybackService : Service() {
             PlaybackState.ACTION_PAUSE or
             PlaybackState.ACTION_PLAY_PAUSE or
             PlaybackState.ACTION_STOP or
-            PlaybackState.ACTION_REWIND or
-            PlaybackState.ACTION_FAST_FORWARD or
             PlaybackState.ACTION_SKIP_TO_NEXT or
             PlaybackState.ACTION_SKIP_TO_PREVIOUS or
             PlaybackState.ACTION_SEEK_TO
@@ -304,10 +296,10 @@ class RadioPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val rewindIntent = PendingIntent.getService(
+        val previousIntent = PendingIntent.getService(
             this,
             3,
-            Intent(this, RadioPlaybackService::class.java).apply { action = ACTION_REWIND_15 },
+            Intent(this, RadioPlaybackService::class.java).apply { action = ACTION_PREVIOUS_TRACK },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -318,10 +310,10 @@ class RadioPlaybackService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val forwardIntent = PendingIntent.getService(
+        val nextIntent = PendingIntent.getService(
             this,
             4,
-            Intent(this, RadioPlaybackService::class.java).apply { action = ACTION_FORWARD_30 },
+            Intent(this, RadioPlaybackService::class.java).apply { action = ACTION_NEXT_TRACK },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
@@ -342,10 +334,10 @@ class RadioPlaybackService : Service() {
             Notification.Builder(this)
         }
 
-        val rewindAction = Notification.Action.Builder(
-            Icon.createWithResource(this, android.R.drawable.ic_media_rew),
-            "-15s",
-            rewindIntent
+        val previousAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+            "Previous",
+            previousIntent
         ).build()
 
         val toggleAction = Notification.Action.Builder(
@@ -354,10 +346,10 @@ class RadioPlaybackService : Service() {
             toggleIntent
         ).build()
 
-        val forwardAction = Notification.Action.Builder(
-            Icon.createWithResource(this, android.R.drawable.ic_media_ff),
-            "+30s",
-            forwardIntent
+        val nextAction = Notification.Action.Builder(
+            Icon.createWithResource(this, android.R.drawable.ic_media_next),
+            "Next",
+            nextIntent
         ).build()
 
         val stopAction = Notification.Action.Builder(
@@ -380,9 +372,9 @@ class RadioPlaybackService : Service() {
             .setOngoing(isPlaying)
             .setOnlyAlertOnce(true)
             .setVisibility(Notification.VISIBILITY_PUBLIC)
-            .addAction(rewindAction)
+            .addAction(previousAction)
             .addAction(toggleAction)
-            .addAction(forwardAction)
+            .addAction(nextAction)
             .addAction(stopAction)
             .setStyle(mediaStyle)
             .build()
@@ -394,8 +386,8 @@ class RadioPlaybackService : Service() {
 
         const val ACTION_START_OR_UPDATE = "com.example.media.ACTION_START_OR_UPDATE"
         const val ACTION_TOGGLE_PLAY_PAUSE = "com.example.media.ACTION_TOGGLE_PLAY_PAUSE"
-        const val ACTION_REWIND_15 = "com.example.media.ACTION_REWIND_15"
-        const val ACTION_FORWARD_30 = "com.example.media.ACTION_FORWARD_30"
+        const val ACTION_PREVIOUS_TRACK = "com.example.media.ACTION_PREVIOUS_TRACK"
+        const val ACTION_NEXT_TRACK = "com.example.media.ACTION_NEXT_TRACK"
         const val ACTION_STOP_SERVICE = "com.example.media.ACTION_STOP_SERVICE"
         const val ACTION_STOP_NOTIFICATION_ONLY = "com.example.media.ACTION_STOP_NOTIFICATION_ONLY"
 

@@ -186,8 +186,6 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         RadioServiceBridge.onPlay = { resumeRadio() }
         RadioServiceBridge.onPause = { pauseRadio() }
         RadioServiceBridge.onStopPlayback = { stopRadio() }
-        RadioServiceBridge.onSkipBackward = { seekRadioBy(-15_000L) }
-        RadioServiceBridge.onSkipForward = { seekRadioBy(30_000L) }
         RadioServiceBridge.onNextEpisode = { nextPodcastEpisode() }
         RadioServiceBridge.onPreviousEpisode = { previousPodcastEpisode() }
         RadioServiceBridge.onSeekTo = { posMs -> seekRadioTo(posMs) }
@@ -540,7 +538,6 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
                 podcastPreferences.preferredPodcasts.value,
                 DefaultRadioStations.PRESET_STATIONS
             ) != null ||
-            LocalCommandParser.detectSeekDeltaMs(normalized) != null ||
             LocalCommandParser.detectEpisodeNavCommand(normalized) != null ||
             LocalCommandParser.detectSleepTimerCommand(normalized) != null ||
             LocalCommandParser.extractExplicitGoogleSearch(rawCandidate) != null
@@ -548,7 +545,13 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
 
     fun processUserQuestion(rawQuestion: String) {
         val question = SpeechTranscriptProcessor.cleanDisfluencies(rawQuestion).take(MAX_QUERY_LENGTH)
-        if (question.isBlank()) return
+        if (question.isBlank()) {
+            _assistantState.value = AssistantState.IDLE
+            _statusText.value = "Mic off"
+            radioManager.duck(false)
+            audioFocusManager.abandonVoiceFocus()
+            return
+        }
 
         val normalized = question.lowercase(Locale.US).replace(Regex("""[^a-z0-9\s]"""), "")
 
@@ -653,27 +656,19 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
             return
         }
 
-        // 4b. 100% Local Podcast Seek, Episode Step & Sleep Timer Voice Commands
-        val seekDelta = LocalCommandParser.detectSeekDeltaMs(normalized)
-        if (seekDelta != null && currentRadioStation.value != null) {
-            _currentQuestion.value = question
-            seekRadioBy(seekDelta)
-            val seconds = kotlin.math.abs(seekDelta / 1000L)
-            val dir = if (seekDelta >= 0) "forward" else "back"
-            val msg = "Skipped $dir $seconds seconds."
-            _spokenAnswer.value = msg
-            speakResponse(msg)
-            return
-        }
-
+        // 4b. 100% Local Track / Episode Step & Sleep Timer Voice Commands
         val episodeStep = LocalCommandParser.detectEpisodeNavCommand(normalized)
         if (episodeStep != null && currentRadioStation.value != null) {
             _currentQuestion.value = question
             val switched = if (episodeStep > 0) nextPodcastEpisode() else previousPodcastEpisode()
             val msg = if (switched) {
-                currentEpisodeTitle.value?.let { "Playing $it." } ?: "Switched episode."
+                currentEpisodeTitle.value?.let { "Playing $it." } ?: "Switched track."
             } else {
-                "No other episode available in this feed."
+                if (episodeStep > 0) {
+                    "Already at the last track or episode."
+                } else {
+                    "Already at the first track or episode."
+                }
             }
             _spokenAnswer.value = msg
             speakResponse(msg)
@@ -1587,10 +1582,6 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun seekRadioBy(deltaMs: Long) {
-        radioManager.seekBy(deltaMs)
-    }
-
     fun seekRadioTo(targetMs: Long) {
         radioManager.seekTo(targetMs)
     }
@@ -1781,8 +1772,6 @@ class VoiceGemViewModel(application: Application) : AndroidViewModel(application
         RadioServiceBridge.onPlay = null
         RadioServiceBridge.onPause = null
         RadioServiceBridge.onStopPlayback = null
-        RadioServiceBridge.onSkipBackward = null
-        RadioServiceBridge.onSkipForward = null
         RadioServiceBridge.onNextEpisode = null
         RadioServiceBridge.onPreviousEpisode = null
         RadioServiceBridge.onSeekTo = null

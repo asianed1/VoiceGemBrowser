@@ -3,8 +3,10 @@ package com.example
 import android.app.Application
 import android.media.AudioFormat
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.junit4.createComposeRule
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -26,6 +28,7 @@ import com.example.media.CarAudioStatus
 import com.example.media.DefaultRadioStations
 import com.example.media.LocalAudioTrack
 import com.example.media.LocalMusicRepository
+import com.example.media.PodcastEpisode
 import com.example.ui.LocalCommandParser
 import com.example.ui.VoiceGemScreen
 import com.example.ui.VoiceGemViewModel
@@ -170,6 +173,10 @@ class VoiceGemV15UnitTest {
         assertEquals(1, LocalCommandParser.detectEpisodeNavCommand("next track"))
         assertEquals(-1, LocalCommandParser.detectEpisodeNavCommand("previous track"))
         assertEquals(1, LocalCommandParser.detectEpisodeNavCommand("next song"))
+        assertEquals(1, LocalCommandParser.detectEpisodeNavCommand("play next song"))
+        assertEquals(1, LocalCommandParser.detectEpisodeNavCommand("skip song"))
+        assertEquals(-1, LocalCommandParser.detectEpisodeNavCommand("previous song"))
+        assertEquals(-1, LocalCommandParser.detectEpisodeNavCommand("last song"))
         assertTrue(LocalCommandParser.isStopAudioCommand("stop music"))
         assertTrue(LocalCommandParser.isStopAudioCommand("pause music"))
     }
@@ -318,6 +325,107 @@ class VoiceGemV15UnitTest {
 
         composeTestRule.onNodeWithTag("app_version_badge")
             .assertIsDisplayed()
-            .assertTextContains("v15.0")
+            .assertTextContains("v${BuildConfig.VERSION_NAME}")
+    }
+
+    @Test
+    fun testRadioStationsSheet_nowPlayingUsesPreviousAndNextTrackWithoutInSongSkips() {
+        val samplePlaylist = listOf(
+            PodcastEpisode(title = "Track 1", audioUrl = "content://music/1"),
+            PodcastEpisode(title = "Track 2", audioUrl = "content://music/2"),
+            PodcastEpisode(title = "Track 3", audioUrl = "content://music/3")
+        )
+        var prevTapped = 0
+        var nextTapped = 0
+
+        composeTestRule.setContent {
+            MyApplicationTheme {
+                RadioStationsSheet(
+                    isPlaying = true,
+                    isLoading = false,
+                    currentStation = DefaultRadioStations.createLocalMusicStation("Music"),
+                    isDucked = false,
+                    preferredPodcasts = DefaultRadioStations.DEFAULT_EIGHT_PODCASTS,
+                    episodes = samplePlaylist,
+                    currentEpisodeIndex = 1,
+                    onSelectStation = {},
+                    onTogglePlayPause = {},
+                    onPreviousTrack = { prevTapped++ },
+                    onNextTrack = { nextTapped++ },
+                    onStopRadio = {},
+                    onUpdatePodcastSlot = { _, _, _, _, _ -> true },
+                    onResetPodcastSlot = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+
+        composeTestRule.onNodeWithContentDescription("Back 15 seconds").assertDoesNotExist()
+        composeTestRule.onNodeWithContentDescription("Forward 30 seconds").assertDoesNotExist()
+
+        composeTestRule.onNodeWithTag("now_playing_previous_button")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performClick()
+        composeTestRule.onNodeWithTag("now_playing_next_button")
+            .assertIsDisplayed()
+            .assertIsEnabled()
+            .performClick()
+
+        assertEquals(1, prevTapped)
+        assertEquals(1, nextTapped)
+    }
+
+    @Test
+    fun testStreamRecoveryPolicy_guardsLiveStreamSeekAndIdleDeviceRouting() {
+        // Live radio streams (duration <= 0) must never auto-seek on prepare
+        assertNull(
+            com.example.media.StreamRecoveryPolicy.resolveAutoSeekPositionMs(
+                isLocalContent = false,
+                totalDurationMs = 0L,
+                savedPositionMs = 25_000L
+            )
+        )
+        // Local music tracks always start from the beginning
+        assertNull(
+            com.example.media.StreamRecoveryPolicy.resolveAutoSeekPositionMs(
+                isLocalContent = true,
+                totalDurationMs = 180_000L,
+                savedPositionMs = 25_000L
+            )
+        )
+        // Too early or too close to the end skips auto-seek
+        assertNull(
+            com.example.media.StreamRecoveryPolicy.resolveAutoSeekPositionMs(
+                isLocalContent = false,
+                totalDurationMs = 120_000L,
+                savedPositionMs = 2_000L
+            )
+        )
+        assertNull(
+            com.example.media.StreamRecoveryPolicy.resolveAutoSeekPositionMs(
+                isLocalContent = false,
+                totalDurationMs = 120_000L,
+                savedPositionMs = 115_000L
+            )
+        )
+        // Seekable VOD podcast episode resumes cleanly
+        assertEquals(
+            45_000L,
+            com.example.media.StreamRecoveryPolicy.resolveAutoSeekPositionMs(
+                isLocalContent = false,
+                totalDurationMs = 120_000L,
+                savedPositionMs = 45_000L
+            )
+        )
+
+        // Idle/unprepared RadioStreamManager safely ignores device routing & seek updates
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val manager = com.example.media.RadioStreamManager(app)
+        manager.applyPreferredOutputDevice(null)
+        manager.seekTo(15_000L)
+        manager.pause()
+        manager.release()
     }
 }

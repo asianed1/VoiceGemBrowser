@@ -160,18 +160,6 @@ object LocalCommandParser {
         }
     }
 
-    fun detectSeekDeltaMs(normalized: String): Long? {
-        val forwardHints = listOf("skip forward", "fast forward", "jump forward", "forward 30", "ahead 30", "forward 15", "skip ahead")
-        if (forwardHints.any { normalized.contains(it) }) {
-            return if (normalized.contains("15")) 15_000L else 30_000L
-        }
-        val backHints = listOf("rewind", "skip back", "jump back", "go back 15", "back 15", "back 30")
-        if (backHints.any { normalized.contains(it) }) {
-            return if (normalized.contains("30")) -30_000L else -15_000L
-        }
-        return null
-    }
-
     fun detectEpisodeNavCommand(normalized: String): Int? {
         return when {
             normalized == "next episode" ||
@@ -180,13 +168,18 @@ object LocalCommandParser {
                 normalized == "next track" ||
                 normalized == "play next track" ||
                 normalized == "next song" ||
-                normalized == "skip track" -> 1
+                normalized == "play next song" ||
+                normalized == "skip track" ||
+                normalized == "skip song" -> 1
             normalized == "previous episode" ||
                 normalized == "play previous episode" ||
                 normalized == "latest episode" ||
                 normalized == "previous track" ||
                 normalized == "play previous track" ||
-                normalized == "previous song" -> -1
+                normalized == "previous song" ||
+                normalized == "play previous song" ||
+                normalized == "last track" ||
+                normalized == "last song" -> -1
             else -> null
         }
     }

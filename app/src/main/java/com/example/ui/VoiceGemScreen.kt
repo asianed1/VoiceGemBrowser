@@ -57,6 +57,8 @@ import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Radio
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -540,9 +542,25 @@ fun VoiceGemScreen(
                             }
                         }
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (podcastEpisodes.size > 1) {
+                                val canGoPrevious = currentEpisodeIndex > 0
+                                val canGoNext = currentEpisodeIndex + 1 < podcastEpisodes.size
+                                IconButton(
+                                    onClick = { viewModel.previousPodcastEpisode() },
+                                    enabled = canGoPrevious,
+                                    modifier = Modifier.size(34.dp).testTag("radio_banner_previous")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SkipPrevious,
+                                        contentDescription = "Previous track",
+                                        tint = if (canGoPrevious) Color.White else TextSecondaryLight.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                             IconButton(
                                 onClick = { viewModel.toggleRadioPlayPause() },
-                                modifier = Modifier.size(32.dp).testTag("radio_banner_toggle")
+                                modifier = Modifier.size(34.dp).testTag("radio_banner_toggle")
                             ) {
                                 Icon(
                                     imageVector = if (isRadioPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -551,9 +569,24 @@ fun VoiceGemScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                             }
+                            if (podcastEpisodes.size > 1) {
+                                val canGoNext = currentEpisodeIndex + 1 < podcastEpisodes.size
+                                IconButton(
+                                    onClick = { viewModel.nextPodcastEpisode() },
+                                    enabled = canGoNext,
+                                    modifier = Modifier.size(34.dp).testTag("radio_banner_next")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.SkipNext,
+                                        contentDescription = "Next track",
+                                        tint = if (canGoNext) Color.White else TextSecondaryLight.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                             IconButton(
                                 onClick = { viewModel.stopRadio() },
-                                modifier = Modifier.size(32.dp).testTag("radio_banner_stop")
+                                modifier = Modifier.size(34.dp).testTag("radio_banner_stop")
                             ) {
                                 Icon(
                                     imageVector = Icons.Default.Stop,
@@ -882,8 +915,14 @@ fun VoiceGemScreen(
                 ensurePlaybackNotificationPermission()
                 viewModel.toggleRadioPlayPause()
             },
-            onSeekBackward = { viewModel.seekRadioBy(-15_000L) },
-            onSeekForward = { viewModel.seekRadioBy(30_000L) },
+            onPreviousTrack = {
+                ensurePlaybackNotificationPermission()
+                viewModel.previousPodcastEpisode()
+            },
+            onNextTrack = {
+                ensurePlaybackNotificationPermission()
+                viewModel.nextPodcastEpisode()
+            },
             onSeekTo = { targetMs -> viewModel.seekRadioTo(targetMs) },
             onSetSleepTimerMinutes = { mins -> viewModel.setSleepTimerMinutes(mins) },
             onSetSleepAtEndOfEpisode = { viewModel.setSleepAtEndOfEpisode() },

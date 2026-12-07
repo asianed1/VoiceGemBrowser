@@ -20,6 +20,15 @@
 -keepclassmembers class * extends com.squareup.moshi.JsonAdapter {
     public <init>(com.squareup.moshi.Moshi);
 }
+-keep class com.example.data.model.*JsonAdapter {
+    public <init>(com.squareup.moshi.Moshi);
+}
+-keep class com.example.media.*JsonAdapter {
+    <init>(com.squareup.moshi.Moshi);
+}
+-keep class com.example.messaging.*JsonAdapter {
+    public <init>(com.squareup.moshi.Moshi);
+}
 
 # Retrofit HTTP service interfaces & annotated methods (allow obfuscation of names)
 -dontwarn retrofit2.**

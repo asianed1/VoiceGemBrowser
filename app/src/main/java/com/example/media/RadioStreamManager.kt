@@ -3,6 +3,7 @@ package com.example.media
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Build
 import android.os.PowerManager
@@ -35,6 +36,21 @@ object StreamRecoveryPolicy {
     fun shouldReconnectAfterError(shouldBePlaying: Boolean, attemptCount: Int): Boolean {
         return shouldBePlaying && attemptCount < MAX_AUTO_RECONNECT_ATTEMPTS
     }
+
+    /**
+     * Returns a safe resume position only for seekable on-demand episodes with a known positive duration.
+     * Live streams (duration <= 0) and local music tracks always start from the live/beginning edge.
+     */
+    fun resolveAutoSeekPositionMs(
+        isLocalContent: Boolean,
+        totalDurationMs: Long,
+        savedPositionMs: Long
+    ): Long? {
+        if (isLocalContent || totalDurationMs <= 0L) return null
+        if (savedPositionMs <= 3_000L) return null
+        if (savedPositionMs >= totalDurationMs - 8_000L) return null
+        return savedPositionMs
+    }
 }
 
 class RadioStreamManager(
@@ -44,6 +60,7 @@ class RadioStreamManager(
 ) {
 
     private val appContext = context.applicationContext
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
     private var mediaPlayer: MediaPlayer? = null
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var playbackJob: Job? = null
@@ -58,6 +75,7 @@ class RadioStreamManager(
     private var reconnectAttempts = 0
     private var activeEpisodeAudioUrl: String = ""
     private var activeTrackIsLossless: Boolean = false
+    private var appliedPreferredDeviceId: Int? = null
 
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
@@ -211,9 +229,34 @@ class RadioStreamManager(
     fun applyPreferredOutputDevice(usbDevice: AudioDeviceInfo?) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
         val player = mediaPlayer ?: return
+        if (!isPrepared || hasPlayerError) return
+        applyPreferredDeviceSafe(player, usbDevice ?: preferredOutputDeviceProvider?.invoke(activeTrackIsLossless))
+    }
+
+    private fun applyPreferredDeviceSafe(player: MediaPlayer, candidate: AudioDeviceInfo?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return
+        if (player !== mediaPlayer || !isPrepared || hasPlayerError) return
+
+        val validCandidate = candidate?.takeIf { dev ->
+            val outputs = try {
+                audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            } catch (_: Exception) {
+                null
+            }
+            outputs?.any { it.id == dev.id } == true
+        }
+
         try {
-            val resolvedDevice = usbDevice ?: preferredOutputDeviceProvider?.invoke(activeTrackIsLossless)
-            player.setPreferredDevice(resolvedDevice)
+            if (validCandidate != null) {
+                if (appliedPreferredDeviceId != validCandidate.id) {
+                    if (player.setPreferredDevice(validCandidate)) {
+                        appliedPreferredDeviceId = validCandidate.id
+                    }
+                }
+            } else if (appliedPreferredDeviceId != null) {
+                player.setPreferredDevice(null)
+                appliedPreferredDeviceId = null
+            }
         } catch (e: Exception) {
             Log.w("RadioStreamManager", "Unable to update preferred output device: ${e.message}")
         }
@@ -252,7 +295,11 @@ class RadioStreamManager(
         }
 
         try {
-            val player = MediaPlayer().apply {
+            val player = MediaPlayer()
+            mediaPlayer = player
+            appliedPreferredDeviceId = null
+
+            player.apply {
                 setWakeMode(appContext, PowerManager.PARTIAL_WAKE_LOCK)
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -260,26 +307,26 @@ class RadioStreamManager(
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .build()
                 )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val preferredUsb = preferredOutputDeviceProvider?.invoke(episode.isLossless)
-                    if (preferredUsb != null) {
-                        setPreferredDevice(preferredUsb)
+                setOnErrorListener { mp, what, extra ->
+                    if (mp !== mediaPlayer) {
+                        return@setOnErrorListener true
                     }
-                }
-                if (isLocalContent) {
-                    setDataSource(appContext, episode.audioUrl.toUri())
-                } else {
-                    try {
-                        setDataSource(
-                            appContext,
-                            episode.audioUrl.toUri(),
-                            mapOf("User-Agent" to "Dalvik/2.1.0 (Linux; U; Android) VoiceGemBrowser/${BuildConfig.VERSION_NAME}")
-                        )
-                    } catch (_: Exception) {
-                        setDataSource(episode.audioUrl)
+                    Log.w("RadioStreamManager", "MediaPlayer error what=$what extra=$extra")
+                    hasPlayerError = true
+                    isPrepared = false
+                    loadTimeoutJob?.cancel()
+                    val msg = if (isLocalContent) {
+                        "Unable to play local audio track ($what)"
+                    } else {
+                        "Connection interrupted ($what)"
                     }
+                    handleStreamFailure(station, msg, allowReconnect = !isLocalContent)
+                    true
                 }
                 setOnPreparedListener { mp ->
+                    if (mp !== mediaPlayer || hasPlayerError) {
+                        return@setOnPreparedListener
+                    }
                     loadTimeoutJob?.cancel()
                     isPrepared = true
                     hasPlayerError = false
@@ -293,53 +340,90 @@ class RadioStreamManager(
                     }
                     _durationMs.value = totalDur
 
-                    val savedPos = podcastPreferences?.getSavedPlaybackPosition(station.id, episode.audioUrl) ?: 0L
-                    if (savedPos > 3_000L && (totalDur <= 0L || savedPos < totalDur - 8_000L)) {
-                        try {
-                            mp.seekTo(savedPos.toInt())
-                            _currentPositionMs.value = savedPos
-                        } catch (_: Exception) {
+                    if (totalDur <= 0L && !isLocalContent) {
+                        // Clear any previously saved position on unseekable live radio streams
+                        podcastPreferences?.clearPlaybackPosition(station.id, episode.audioUrl)
+                    }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val preferredUsb = preferredOutputDeviceProvider?.invoke(episode.isLossless)
+                        applyPreferredDeviceSafe(mp, preferredUsb)
+                    }
+
+                    val savedPos = if (isLocalContent) {
+                        0L
+                    } else {
+                        podcastPreferences?.getSavedPlaybackPosition(station.id, episode.audioUrl) ?: 0L
+                    }
+                    val seekTargetMs = StreamRecoveryPolicy.resolveAutoSeekPositionMs(
+                        isLocalContent = isLocalContent,
+                        totalDurationMs = totalDur,
+                        savedPositionMs = savedPos
+                    )
+
+                    fun startPreparedPlayback() {
+                        if (mp !== mediaPlayer || hasPlayerError || !isPrepared) return
+                        if (shouldBePlaying) {
+                            val vol = if (_isDucked.value) 0.15f else 1.0f
+                            try {
+                                mp.setVolume(vol, vol)
+                                mp.start()
+                            } catch (e: Exception) {
+                                Log.w("RadioStreamManager", "MediaPlayer start failed after prepare", e)
+                                handleStreamFailure(
+                                    station = station,
+                                    reason = if (isLocalContent) "Unable to play local audio track" else "Unable to start stream",
+                                    allowReconnect = !isLocalContent
+                                )
+                                return
+                            }
+                            _isPlaying.value = true
+                            _streamStatusDetail.value = if (isLocalContent && episode.formatLabel.isNotBlank()) {
+                                episode.formatLabel
+                            } else {
+                                null
+                            }
+                            startProgressTicker()
+                            val subtitle = when {
+                                isLocalContent && episode.formatLabel.isNotBlank() -> episode.formatLabel
+                                displayEpisode != null -> displayEpisode
+                                else -> "Streaming ${station.name}"
+                            }
+                            syncForegroundService(isPlaying = true, subtitle = subtitle)
+                            Log.i("RadioStreamManager", "Started audio: ${station.name} (${episode.title})")
+                        } else {
+                            _isPlaying.value = false
+                            syncForegroundService(isPlaying = false, subtitle = "Paused")
                         }
                     }
 
-                    if (shouldBePlaying) {
-                        val vol = if (_isDucked.value) 0.15f else 1.0f
+                    if (seekTargetMs != null) {
+                        var startedAfterSeek = false
+                        mp.setOnSeekCompleteListener { seekMp ->
+                            if (!startedAfterSeek) {
+                                startedAfterSeek = true
+                                seekMp.setOnSeekCompleteListener(null)
+                                startPreparedPlayback()
+                            }
+                        }
                         try {
-                            mp.setVolume(vol, vol)
+                            mp.seekTo(seekTargetMs.toInt())
+                            _currentPositionMs.value = seekTargetMs
                         } catch (_: Exception) {
+                            if (!startedAfterSeek) {
+                                startedAfterSeek = true
+                                mp.setOnSeekCompleteListener(null)
+                                startPreparedPlayback()
+                            }
                         }
-                        mp.start()
-                        _isPlaying.value = true
-                        _streamStatusDetail.value = if (isLocalContent && episode.formatLabel.isNotBlank()) {
-                            episode.formatLabel
-                        } else {
-                            null
-                        }
-                        startProgressTicker()
-                        val subtitle = when {
-                            isLocalContent && episode.formatLabel.isNotBlank() -> episode.formatLabel
-                            displayEpisode != null -> displayEpisode
-                            else -> "Streaming ${station.name}"
-                        }
-                        syncForegroundService(isPlaying = true, subtitle = subtitle)
-                        Log.i("RadioStreamManager", "Started audio: ${station.name} (${episode.title})")
                     } else {
-                        _isPlaying.value = false
-                        syncForegroundService(isPlaying = false, subtitle = "Paused")
+                        startPreparedPlayback()
                     }
                 }
-                setOnErrorListener { _, what, extra ->
-                    Log.w("RadioStreamManager", "MediaPlayer error what=$what extra=$extra")
-                    loadTimeoutJob?.cancel()
-                    val msg = if (isLocalContent) {
-                        "Unable to play local audio track ($what)"
-                    } else {
-                        "Connection interrupted ($what)"
+                setOnCompletionListener { mp ->
+                    if (mp !== mediaPlayer || hasPlayerError) {
+                        return@setOnCompletionListener
                     }
-                    handleStreamFailure(station, msg, allowReconnect = !isLocalContent)
-                    true
-                }
-                setOnCompletionListener {
                     Log.i("RadioStreamManager", "Playback completed for ${station.name}")
                     stopProgressTicker()
                     podcastPreferences?.clearPlaybackPosition(station.id, activeEpisodeAudioUrl)
@@ -362,9 +446,21 @@ class RadioStreamManager(
                         syncForegroundService(isPlaying = false, subtitle = "Playback finished")
                     }
                 }
+                if (isLocalContent) {
+                    setDataSource(appContext, episode.audioUrl.toUri())
+                } else {
+                    try {
+                        setDataSource(
+                            appContext,
+                            episode.audioUrl.toUri(),
+                            mapOf("User-Agent" to "Dalvik/2.1.0 (Linux; U; Android) VoiceGemBrowser/${BuildConfig.VERSION_NAME}")
+                        )
+                    } catch (_: Exception) {
+                        setDataSource(episode.audioUrl)
+                    }
+                }
                 prepareAsync()
             }
-            mediaPlayer = player
         } catch (e: Exception) {
             Log.e("RadioStreamManager", "Failed to prepare audio playback", e)
             loadTimeoutJob?.cancel()
@@ -406,33 +502,13 @@ class RadioStreamManager(
         }
     }
 
-    fun seekBy(deltaMs: Long) {
-        val player = mediaPlayer ?: return
-        if (!isPrepared || hasPlayerError) return
-        try {
-            val current = player.currentPosition.toLong().coerceAtLeast(0L)
-            val dur = player.duration.toLong().coerceAtLeast(0L)
-            val target = if (dur > 0L) {
-                (current + deltaMs).coerceIn(0L, (dur - 500L).coerceAtLeast(0L))
-            } else {
-                (current + deltaMs).coerceAtLeast(0L)
-            }
-            seekTo(target)
-        } catch (e: Exception) {
-            Log.w("RadioStreamManager", "Error seeking by delta", e)
-        }
-    }
-
     fun seekTo(targetMs: Long) {
         val player = mediaPlayer ?: return
         if (!isPrepared || hasPlayerError) return
         try {
             val dur = player.duration.toLong().coerceAtLeast(0L)
-            val clamped = if (dur > 0L) {
-                targetMs.coerceIn(0L, (dur - 500L).coerceAtLeast(0L))
-            } else {
-                targetMs.coerceAtLeast(0L)
-            }
+            if (dur <= 0L) return // Live streams without known duration are not seekable
+            val clamped = targetMs.coerceIn(0L, (dur - 500L).coerceAtLeast(0L))
             player.seekTo(clamped.toInt())
             _currentPositionMs.value = clamped
             _currentStation.value?.let { station ->
@@ -491,7 +567,7 @@ class RadioStreamManager(
         stopProgressTicker()
         saveCurrentPositionImmediate()
         try {
-            if (mediaPlayer?.isPlaying == true) {
+            if (isPrepared && !hasPlayerError && mediaPlayer?.isPlaying == true) {
                 mediaPlayer?.pause()
             }
         } catch (e: Exception) {
@@ -528,6 +604,8 @@ class RadioStreamManager(
             } catch (e: Exception) {
                 Log.w("RadioStreamManager", "MediaPlayer resume failed; restarting stream", e)
                 hasPlayerError = true
+                isPrepared = false
+                releasePlayerOnly()
             }
         }
 
@@ -593,7 +671,7 @@ class RadioStreamManager(
                         _currentPositionMs.value = pos
                         _durationMs.value = dur
                         tickCount++
-                        if (tickCount % 5 == 0) {
+                        if (dur > 0L && tickCount % 5 == 0) {
                             _currentStation.value?.let { station ->
                                 podcastPreferences?.savePlaybackPosition(station.id, activeEpisodeAudioUrl, pos)
                             }
@@ -613,6 +691,8 @@ class RadioStreamManager(
     private fun saveCurrentPositionImmediate() {
         val station = _currentStation.value ?: return
         if (activeEpisodeAudioUrl.isBlank()) return
+        val dur = _durationMs.value
+        if (dur <= 0L) return // Never persist seek offsets for live streams without duration
         val pos = try {
             if (isPrepared && !hasPlayerError) {
                 mediaPlayer?.currentPosition?.toLong()?.coerceAtLeast(0L) ?: _currentPositionMs.value
@@ -639,14 +719,16 @@ class RadioStreamManager(
         val oldPlayer = mediaPlayer
         mediaPlayer = null
         isPrepared = false
+        appliedPreferredDeviceId = null
         if (oldPlayer != null) {
+            try {
+                oldPlayer.setOnPreparedListener(null)
+                oldPlayer.setOnSeekCompleteListener(null)
+                oldPlayer.setOnErrorListener(null)
+                oldPlayer.setOnCompletionListener(null)
+            } catch (_: Exception) {
+            }
             scope.launch(Dispatchers.IO) {
-                try {
-                    if (oldPlayer.isPlaying) {
-                        oldPlayer.stop()
-                    }
-                } catch (_: Exception) {
-                }
                 try {
                     oldPlayer.reset()
                 } catch (_: Exception) {

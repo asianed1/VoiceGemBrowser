@@ -199,10 +199,10 @@ class VoiceGemV7UnitTest {
         assertNotNull(customMatch)
         assertEquals(1, customMatch?.slotNumber)
 
-        assertEquals(30_000L, LocalCommandParser.detectSeekDeltaMs("skip forward 30 seconds"))
-        assertEquals(-15_000L, LocalCommandParser.detectSeekDeltaMs("rewind 15 seconds"))
         assertEquals(1, LocalCommandParser.detectEpisodeNavCommand("next episode"))
         assertEquals(-1, LocalCommandParser.detectEpisodeNavCommand("previous episode"))
+        assertEquals(1, LocalCommandParser.detectEpisodeNavCommand("next song"))
+        assertEquals(-1, LocalCommandParser.detectEpisodeNavCommand("previous song"))
         assertEquals(30, LocalCommandParser.detectSleepTimerCommand("set sleep timer for 30 minutes"))
         assertEquals(-1, LocalCommandParser.detectSleepTimerCommand("sleep timer end of episode"))
         assertEquals(0, LocalCommandParser.detectSleepTimerCommand("cancel sleep timer"))

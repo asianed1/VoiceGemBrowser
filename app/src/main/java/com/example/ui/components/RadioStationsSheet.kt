@@ -26,14 +26,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeDown
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.FastForward
-import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.QueueMusic
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -112,8 +112,8 @@ fun RadioStationsSheet(
     onSelectStation: (RadioStation) -> Unit,
     onSelectEpisode: (Int) -> Unit = {},
     onTogglePlayPause: () -> Unit,
-    onSeekBackward: () -> Unit = {},
-    onSeekForward: () -> Unit = {},
+    onPreviousTrack: () -> Unit = {},
+    onNextTrack: () -> Unit = {},
     onSeekTo: (Long) -> Unit = {},
     onSetSleepTimerMinutes: (Int) -> Unit = {},
     onSetSleepAtEndOfEpisode: () -> Unit = {},
@@ -303,21 +303,28 @@ fun RadioStationsSheet(
                                     strokeWidth = 2.dp
                                 )
                             } else {
+                                val canGoPrevious = currentEpisodeIndex > 0 && episodes.size > 1
+                                val canGoNext = currentEpisodeIndex + 1 < episodes.size && episodes.size > 1
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     IconButton(
-                                        onClick = onSeekBackward,
-                                        modifier = Modifier.size(36.dp)
+                                        onClick = onPreviousTrack,
+                                        enabled = canGoPrevious,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .testTag("now_playing_previous_button")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.FastRewind,
-                                            contentDescription = "Back 15 seconds",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp)
+                                            imageVector = Icons.Default.SkipPrevious,
+                                            contentDescription = "Previous track",
+                                            tint = if (canGoPrevious) Color.White else TextSecondaryLight.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(22.dp)
                                         )
                                     }
                                     IconButton(
                                         onClick = onTogglePlayPause,
-                                        modifier = Modifier.size(40.dp)
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .testTag("now_playing_play_pause_button")
                                     ) {
                                         Icon(
                                             imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
@@ -327,14 +334,17 @@ fun RadioStationsSheet(
                                         )
                                     }
                                     IconButton(
-                                        onClick = onSeekForward,
-                                        modifier = Modifier.size(36.dp)
+                                        onClick = onNextTrack,
+                                        enabled = canGoNext,
+                                        modifier = Modifier
+                                            .size(44.dp)
+                                            .testTag("now_playing_next_button")
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Default.FastForward,
-                                            contentDescription = "Forward 30 seconds",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp)
+                                            imageVector = Icons.Default.SkipNext,
+                                            contentDescription = "Next track",
+                                            tint = if (canGoNext) Color.White else TextSecondaryLight.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(22.dp)
                                         )
                                     }
                                 }
@@ -634,7 +644,7 @@ fun RadioStationsSheet(
                     .padding(10.dp)
             ) {
                 Text(
-                    text = "Tip: Say 'Play NPR', 'Play BBC', 'Play my music', 'Play Podcast 1'–'8', 'Forward 30 seconds', 'Next track', or 'Sleep timer 30 minutes'.",
+                    text = "Tip: Say 'Play NPR', 'Play BBC', 'Play my music', 'Play Podcast 1'–'8', 'Previous track', 'Next track', or 'Sleep timer 30 minutes'.",
                     fontSize = 11.sp,
                     color = GemCyan,
                     lineHeight = 15.sp
